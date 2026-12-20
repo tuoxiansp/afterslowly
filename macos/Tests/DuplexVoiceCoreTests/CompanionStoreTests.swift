@@ -98,6 +98,12 @@ final class CompanionStoreTests: XCTestCase {
     @MainActor
     func testDualStandbyModeSwitching() {
         let store = makeIsolatedStore()
+        // Default startup mode is always-on full-duplex listening
+        XCTAssertEqual(store.standbyMode, .alwaysOn)
+        XCTAssertTrue(store.isMicActive)
+
+        // Switch to optional hotkey standby mode (starts muted)
+        store.setStandbyMode(.hotkeyStandby, announce: false)
         XCTAssertEqual(store.standbyMode, .hotkeyStandby)
         XCTAssertFalse(store.isMicActive)
 
@@ -124,7 +130,7 @@ final class CompanionStoreTests: XCTestCase {
         XCTAssertEqual(StandbyMode.alwaysOn.displayTitle, "开机自动开麦 · 全时聆听")
         XCTAssertEqual(CompanionStore.speedPresets, [0.8, 1.0, 1.2, 1.5, 1.8])
 
-        // Switch to always-on full-duplex mode
+        // Switch back to always-on full-duplex mode
         store.setStandbyMode(.alwaysOn, announce: false)
         XCTAssertEqual(store.standbyMode, .alwaysOn)
         XCTAssertTrue(store.isMicActive)
@@ -323,14 +329,10 @@ final class CompanionStoreTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defaults.removePersistentDomain(forName: suiteName)
 
-        // 1. Hotkey standby: starts muted on cold launch, wakes via hotkey once ready,
-        //    and starts muted again on next cold launch ("开机静音 · 按热键开/关麦")
+        // 1. Default always-on mode starts listening on cold launch and survives transient permission denial
         let store1 = CompanionStore(defaults: defaults, environment: [:])
         store1.backendPhase = .ready
-        XCTAssertFalse(store1.isMicActive)
-        XCTAssertFalse(store1.shouldAutoRestoreListening)
-
-        store1.toggleMicrophoneListening()
+        XCTAssertEqual(store1.standbyMode, .alwaysOn)
         XCTAssertTrue(store1.isMicActive)
         XCTAssertTrue(store1.shouldAutoRestoreListening)
 
@@ -341,24 +343,14 @@ final class CompanionStoreTests: XCTestCase {
         XCTAssertFalse(store1.userExplicitlyMuted)
         XCTAssertTrue(store1.shouldAutoRestoreListening)
 
-        // Cold relaunch in hotkeyStandby honestly starts muted
-        let relaunchedHotkey = CompanionStore(defaults: defaults, environment: [:])
-        XCTAssertEqual(relaunchedHotkey.standbyMode, .hotkeyStandby)
-        XCTAssertFalse(relaunchedHotkey.isMicActive)
-        XCTAssertFalse(relaunchedHotkey.shouldAutoRestoreListening)
-
-        // 3. Always-on mode auto-restores across cold launches unless the user explicitly mutes
-        relaunchedHotkey.setStandbyMode(.alwaysOn, announce: false)
-        XCTAssertTrue(relaunchedHotkey.isMicActive)
-        XCTAssertFalse(relaunchedHotkey.userExplicitlyMuted)
-        XCTAssertTrue(relaunchedHotkey.shouldAutoRestoreListening)
-
+        // Cold relaunch in default alwaysOn auto-restores listening
         let relaunchedAlwaysOn = CompanionStore(defaults: defaults, environment: [:])
         XCTAssertEqual(relaunchedAlwaysOn.standbyMode, .alwaysOn)
         XCTAssertTrue(relaunchedAlwaysOn.isMicActive)
         XCTAssertTrue(relaunchedAlwaysOn.shouldAutoRestoreListening)
 
-        relaunchedAlwaysOn.toggleMicrophoneListening() // explicit mute
+        // Explicit mute in always-on persists across cold launches
+        relaunchedAlwaysOn.toggleMicrophoneListening()
         XCTAssertFalse(relaunchedAlwaysOn.isMicActive)
         XCTAssertTrue(relaunchedAlwaysOn.userExplicitlyMuted)
         XCTAssertFalse(relaunchedAlwaysOn.shouldAutoRestoreListening)
@@ -368,6 +360,22 @@ final class CompanionStoreTests: XCTestCase {
         XCTAssertFalse(relaunchedAfterExplicitMute.isMicActive)
         XCTAssertTrue(relaunchedAfterExplicitMute.userExplicitlyMuted)
         XCTAssertFalse(relaunchedAfterExplicitMute.shouldAutoRestoreListening)
+
+        // 3. Optional hotkey standby: starts muted on cold launch, wakes via hotkey once ready,
+        //    and starts muted again on next cold launch ("开机静音 · 按热键开/关麦")
+        relaunchedAfterExplicitMute.setStandbyMode(.hotkeyStandby, announce: false)
+        relaunchedAfterExplicitMute.backendPhase = .ready
+        XCTAssertFalse(relaunchedAfterExplicitMute.isMicActive)
+        XCTAssertFalse(relaunchedAfterExplicitMute.shouldAutoRestoreListening)
+
+        relaunchedAfterExplicitMute.toggleMicrophoneListening()
+        XCTAssertTrue(relaunchedAfterExplicitMute.isMicActive)
+        XCTAssertTrue(relaunchedAfterExplicitMute.shouldAutoRestoreListening)
+
+        let relaunchedHotkey = CompanionStore(defaults: defaults, environment: [:])
+        XCTAssertEqual(relaunchedHotkey.standbyMode, .hotkeyStandby)
+        XCTAssertFalse(relaunchedHotkey.isMicActive)
+        XCTAssertFalse(relaunchedHotkey.shouldAutoRestoreListening)
     }
 
     @MainActor
@@ -472,10 +480,13 @@ final class CompanionStoreTests: XCTestCase {
 
         let store = CompanionStore(defaults: defaults, environment: [:])
         XCTAssertFalse(store.hasCompletedFirstHotkey)
+        // Default always-on mode is already listening, so it does not prompt to press ⌥Space
+        store.backendPhase = .ready
+        XCTAssertTrue(store.isMicActive)
         XCTAssertFalse(store.shouldShowFirstLaunchReadyPrompt)
 
-        // Once backend becomes ready, show whisper-light first-launch prompt
-        store.backendPhase = .ready
+        // In hotkey standby mode (muted), show whisper-light first-launch prompt until first hotkey press
+        store.setStandbyMode(.hotkeyStandby, announce: false)
         XCTAssertTrue(store.shouldShowFirstLaunchReadyPrompt)
         XCTAssertEqual(store.firstLaunchReadyPromptText, "After Slowly 已就绪 · 按 ⌥Space 开口")
 

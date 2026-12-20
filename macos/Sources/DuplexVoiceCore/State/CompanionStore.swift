@@ -354,7 +354,7 @@ public final class CompanionStore {
         self.defaults = defaults
 
         let savedMode = defaults.string(forKey: DefaultsKey.standbyMode)
-            .flatMap(StandbyMode.init(rawValue:)) ?? .hotkeyStandby
+            .flatMap(StandbyMode.init(rawValue:)) ?? .alwaysOn
         let savedExplicitMute = defaults.object(forKey: DefaultsKey.userExplicitlyMuted) as? Bool ?? false
         let initialMicActive: Bool
         switch savedMode {

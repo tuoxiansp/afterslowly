@@ -105,7 +105,7 @@ public final class DuplexAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        if store.hasCompletedFirstHotkey {
+        if store.standbyMode == .alwaysOn || store.hasCompletedFirstHotkey {
             let modeSuffix = store.standbyMode == .alwaysOn
                 ? "全时聆听"
                 : "\(store.toggleHotkeyPreset.displayLabel) 开口"
@@ -127,8 +127,10 @@ public final class DuplexAppDelegate: NSObject, NSApplicationDelegate {
         let symbol: String
         switch store.backendPhase {
         case .ready:
-            noticeText = "After Slowly 已就绪 · 按 \(store.toggleHotkeyPreset.displayLabel) 开口"
-            symbol = "waveform"
+            noticeText = store.isMicActive
+                ? "After Slowly 聆听中 · 直接开口（\(store.toggleHotkeyPreset.displayLabel) 静音）"
+                : "After Slowly 已静音 · 按 \(store.toggleHotkeyPreset.displayLabel) 开麦"
+            symbol = store.isMicActive ? "waveform" : "mic.slash"
         case .starting, .loadingModels:
             noticeText = store.loadingProgressText ?? "After Slowly · 模型加载中…"
             symbol = "waveform.badge.ellipsis"

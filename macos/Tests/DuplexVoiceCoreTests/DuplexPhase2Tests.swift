@@ -1491,9 +1491,7 @@ final class DuplexPhase2Tests: XCTestCase {
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertEqual(store.backendPhase, .ready)
 
-        // Open mic via hotkey while ready
-        store.toggleMicrophoneListening()
-        try await Task.sleep(for: .milliseconds(30))
+        // Default always-on mode is already listening and capturing audio once ready
         XCTAssertTrue(store.isMicActive)
         XCTAssertTrue(controller.isCapturingAudio)
 
@@ -1848,6 +1846,7 @@ final class DuplexPhase2Tests: XCTestCase {
     @MainActor
     func testMicPermissionPreCheckAndIdleAmbientEnergyFeedback() async throws {
         let store = makeIsolatedStore()
+        store.setStandbyMode(.hotkeyStandby, announce: false)
         store.backendPhase = .ready
 
         let ws = MockWebSocketConnection()

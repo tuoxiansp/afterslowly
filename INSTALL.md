@@ -182,9 +182,9 @@ cd ~/my-afterslowly && afterslowly start --daemon --json
 Send the user these exact 4 points once the daemon is ready and `AfterSlowly.app` is open:
 
 1. **No Dock icon**: Check your **top-right menu bar** for the After Slowly icon (clicking the app again also opens the menu bar panel).
-2. **Watch the right edge**: A faint right-edge whisper shows model loading progress and turns into the ready hint (`⌥Space`) once all models are loaded.
-3. **Press `⌥Space` to talk**: Grant Microphone permission when prompted. Press `⌥Space` again anytime to mute and immediately stop the assistant speaking (without clearing history).
-4. **Try interrupting mid-sentence**: Talk over the assistant while it replies — playback stops immediately and it responds to your interruption. (`⌥⇧R` resets conversation history.)
+2. **Always on by default**: A faint right-edge whisper tracks model loading; once ready, After Slowly starts listening automatically (grant Microphone permission when prompted).
+3. **Just talk — no hotkey needed**: Speak out loud anytime without switching windows or interrupting your main thread, and talk over the reply anytime to interrupt mid-sentence.
+4. **Mute when you want quiet**: Press `⌥Space` anytime to mute and immediately stop playback without clearing history (press `⌥Space` again to resume; `⌥⇧Space` toggles always-on vs. muted startup; `⌥⇧R` resets conversation history).
 
 ---
 

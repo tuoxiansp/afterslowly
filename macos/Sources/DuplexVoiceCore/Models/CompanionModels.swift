@@ -21,26 +21,26 @@ public enum DuplexState: String, Codable, Sendable, CaseIterable {
 
 /// User-selectable desktop startup & standby behavior.
 public enum StandbyMode: String, Codable, Sendable, CaseIterable {
-    /// Start muted on launch; press global hotkey to toggle microphone on/off.
-    case hotkeyStandby = "hotkey_standby"
-    /// Start with microphone open on launch for hands-free full-duplex conversation.
+    /// Default: start with microphone open on launch for always-on, hands-free full-duplex conversation.
     case alwaysOn = "always_on"
+    /// Optional: start muted on launch; press global hotkey to toggle microphone on/off.
+    case hotkeyStandby = "hotkey_standby"
 
     public var displayTitle: String {
         switch self {
-        case .hotkeyStandby:
-            return "开机静音 · 按热键开/关麦"
         case .alwaysOn:
             return "开机自动开麦 · 全时聆听"
+        case .hotkeyStandby:
+            return "开机静音 · 按热键开/关麦"
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .hotkeyStandby:
-            return "开机静音"
         case .alwaysOn:
             return "全时聆听"
+        case .hotkeyStandby:
+            return "开机静音"
         }
     }
 }
