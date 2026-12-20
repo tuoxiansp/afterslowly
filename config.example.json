@@ -1,0 +1,46 @@
+{
+  "version": 2,
+  "tts_speed": 1.2,
+  "coordinator_agent": {
+    "plugin": "openai-compatible",
+    "provider": "openai",
+    "model": "gpt-4o-mini",
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "options": [],
+    "extra": {}
+  },
+  "worker_agent": {
+    "enabled": false,
+    "mode": "disabled",
+    "plugin": "none",
+    "provider": null,
+    "model": null,
+    "options": [],
+    "isolation": null,
+    "extra": {}
+  },
+  "backends": {
+    "asr": "qwen3-mlx",
+    "turn_detector": "qwen-jev-mlx",
+    "tts": "qwen3-mlx",
+    "remote_url": null,
+    "remote_timeout_s": 15.0,
+    "remote_token_env": null
+  },
+  "thresholds": {
+    "turn_complete_threshold": 0.65,
+    "turn_complete_high_threshold": 0.95,
+    "turn_complete_confirm_steps": 2,
+    "barge_in_threshold": 0.45,
+    "barge_in_high_threshold": 0.68,
+    "barge_in_confirm_steps": 1,
+    "speech_start_threshold": 0.45,
+    "rms_energy_floor": 0.008,
+    "min_speech_ms": 240,
+    "silence_fallback_ms": 1800,
+    "barge_in_grace_ms": 100,
+    "asr_partial_interval_ms": 320,
+    "proactive_idle_grace_ms": 600
+  }
+}

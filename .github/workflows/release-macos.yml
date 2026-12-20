@@ -1,0 +1,74 @@
+name: Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-release:
+    name: Build & Package AfterSlowly.app (arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Inspect Swift toolchain
+        run: swift --version
+
+      - name: Run macOS Swift unit tests
+        run: swift test --package-path macos
+
+      - name: Build release AfterSlowly.app bundle
+        env:
+          AFTERSLOWLY_RELEASE_BUNDLE: "1"
+        run: ./scripts/build_macos_app.sh release
+
+      - name: Stamp tag version into Info.plist
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PLIST="macos/dist/AfterSlowly.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $TAG_VERSION" "$PLIST"
+          codesign --force --deep --sign - macos/dist/AfterSlowly.app
+          codesign --verify --deep --strict macos/dist/AfterSlowly.app
+
+      - name: Package AfterSlowly-macos-arm64.zip
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            macos/dist/AfterSlowly.app \
+            dist/AfterSlowly-macos-arm64.zip
+          shasum -a 256 dist/AfterSlowly-macos-arm64.zip > dist/AfterSlowly-macos-arm64.zip.sha256
+          ls -lh dist/
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AfterSlowly-macos-arm64
+          path: |
+            dist/AfterSlowly-macos-arm64.zip
+            dist/AfterSlowly-macos-arm64.zip.sha256
+
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/AfterSlowly-macos-arm64.zip
+            dist/AfterSlowly-macos-arm64.zip.sha256
+          body: |
+            ### After Slowly for macOS (Apple Silicon, macOS 14+)
+
+            1. Download `AfterSlowly-macos-arm64.zip`, unzip, and drag `AfterSlowly.app` into `/Applications/`.
+            2. If macOS Gatekeeper flags the ad-hoc signed open-source build on first launch, run:
+               ```bash
+               xattr -dr com.apple.quarantine /Applications/AfterSlowly.app
+               ```
+            3. Launch `AfterSlowly.app` (no Dock icon — check the top-right menu bar and press `⌥Space` to talk).

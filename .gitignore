@@ -1,0 +1,56 @@
+# Python & virtual environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+
+# Model caches & temp audio artifacts
+*.wav
+*.pcm
+*.mp3
+*.aiff
+*.flac
+*.ogg
+*.m4a
+*.webm
+*.bin
+*.onnx
+*.safetensors
+.cache/
+/models/
+tmp/
+*.tmp
+
+# Local runtime state, configs & secrets
+*.npy
+*.npy.meta.json
+config.json
+config.local.json
+*.local.json
+!config.example.json
+.duplex-voice/
+my-afterslowly/
+
+# OS, editors, logs & local env
+.DS_Store
+.vscode/
+.idea/
+logs/
+*.log
+*.log.*
+.env
+.env.*
+!.env.example
+
+# macOS Swift desktop app build artifacts
+macos/.build/
+macos/.swiftpm/
+macos/dist/

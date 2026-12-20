@@ -1,0 +1,73 @@
+[project]
+name = "afterslowly"
+version = "0.1.0"
+description = "After Slowly v3 — Pi-minimal, voice-first local full-duplex Ambient ADE with pluggable ASR, Turn Detection, TTS, and dual-agent (Coordinator + Worker) orchestration"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    # Web server, HTTP client, & audio utilities
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
+    "python-multipart>=0.0.12",
+    "numpy>=1.26.0,<3.0.0",
+    "scipy>=1.13.0",
+    "soundfile>=0.12.1",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+mlx = [
+    # Apple Silicon MLX runtimes (ASR + Turn Detection + TTS)
+    "mlx>=0.32.4",
+    "mlx-qwen3-asr>=0.4.4",
+    "mlx-audio>=0.6.0",
+    "mlx-qwen-audio-jev @ git+https://github.com/vanch007/mlx-qwen-audio-jev.git@68db967fc0b1d2dd644d39e7ae3d0fcf273dc166",
+    "huggingface-hub>=0.25.0",
+    "safetensors>=0.4.0",
+    "tokenizers>=0.20.0,<1.0.0",
+    "regex>=2023.0.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.scripts]
+afterslowly = "afterslowly.runtime.cli:main"
+duplex = "afterslowly.runtime.cli:main"
+
+[project.entry-points."afterslowly.asr"]
+qwen3-mlx = "afterslowly.speech.plugins:qwen3_mlx_asr_descriptor"
+remote-http = "afterslowly.speech.plugins:remote_http_asr_descriptor"
+
+[project.entry-points."afterslowly.turn_detector"]
+qwen-jev-mlx = "afterslowly.speech.plugins:qwen_jev_mlx_descriptor"
+remote-http = "afterslowly.speech.plugins:remote_http_turn_detector_descriptor"
+
+[project.entry-points."afterslowly.tts"]
+qwen3-mlx = "afterslowly.speech.plugins:qwen3_mlx_tts_descriptor"
+remote-http = "afterslowly.speech.plugins:remote_http_tts_descriptor"
+
+[project.entry-points."afterslowly.agent"]
+openai-compatible = "afterslowly.runtime.plugins:openai_compatible_agent_descriptor"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["afterslowly"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
