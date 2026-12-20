@@ -17,7 +17,9 @@ from __future__ import annotations
 import ast
 import asyncio
 from collections.abc import AsyncIterator
+import gc
 import io
+import logging
 from pathlib import Path
 import struct
 import subprocess
@@ -36,6 +38,7 @@ import soundfile as sf
 from afterslowly.core.audio_utils import float32_to_pcm16_bytes, pcm16_bytes_to_float32
 from afterslowly.core.interfaces import (
     ASRBackend,
+    ASRCapabilities,
     ASRResult,
     CancelEvent,
     JevDecision,
@@ -1008,11 +1011,19 @@ def test_run_worker_invokes_uvicorn_with_configured_app(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    def _fake_uvicorn_run(app: Any, *, host: str, port: int, log_level: str) -> None:
+    def _fake_uvicorn_run(
+        app: Any,
+        *,
+        host: str,
+        port: int,
+        log_level: str,
+        timeout_keep_alive: int,
+    ) -> None:
         captured["app"] = app
         captured["host"] = host
         captured["port"] = port
         captured["log_level"] = log_level
+        captured["timeout_keep_alive"] = timeout_keep_alive
 
     import uvicorn
 
@@ -1030,6 +1041,7 @@ def test_run_worker_invokes_uvicorn_with_configured_app(
     assert captured["host"] == "127.0.0.1"
     assert captured["port"] == 8799
     assert captured["log_level"] == "warning"
+    assert captured["timeout_keep_alive"] == 65
     assert captured["app"].state.worker_state.asr_plugin == "fake-asr"
 
 
@@ -1264,3 +1276,316 @@ async def test_remote_http_tts_fragmented_binary_frame_reassembly() -> None:
         assert chunks[1].samples.size == 2 and chunks[1].is_final is True
     finally:
         await tts.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase P0 Regressions (Capabilities, Cancel Leak, Jev Tail Silence, TTFA Log)
+# ---------------------------------------------------------------------------
+
+
+def test_asr_backend_capabilities_and_remote_turn_detector_gate_invariants() -> None:
+    mlx_asr = Qwen3ASRBackend(warmup=False)
+    assert mlx_asr.supports_streaming is True
+    assert mlx_asr.capabilities == ASRCapabilities(
+        supports_streaming=True,
+        supports_language_hint=True,
+        internal_empty_fallback=True,
+    )
+    assert mlx_asr.capabilities.to_dict()["internal_empty_fallback"] is True
+
+    assert RemoteHttpASRBackend.supports_streaming is False
+    remote_asr = RemoteHttpASRBackend(base_url="http://worker.local")
+    assert remote_asr.supports_streaming is False
+    assert remote_asr.capabilities == ASRCapabilities(
+        supports_streaming=False,
+        supports_language_hint=True,
+        internal_empty_fallback=False,
+    )
+    assert remote_asr.capabilities.to_dict() == {
+        "supports_streaming": False,
+        "supports_language_hint": True,
+        "internal_empty_fallback": False,
+    }
+
+    # Conservative RMS gate (0.004) and trailing-silence passthrough stay intact
+    remote_jev = RemoteHttpTurnDetectorBackend(base_url="http://worker.local")
+    assert remote_jev.rms_gate == pytest.approx(0.004)
+    quiet = np.zeros(2560, dtype=np.float32)
+    loud = _make_tone(280.0, duration_s=0.16, sr=16000, amp=0.05)
+
+    _, _, gated = remote_jev._prepare_step(quiet, assistant_speaking=False)
+    assert gated is not None and gated.raw_scores.get("gated") == 1.0
+
+    arr, _, gated_loud = remote_jev._prepare_step(loud, assistant_speaking=False)
+    assert gated_loud is None and arr is not None
+    remote_jev._record_decision(
+        JevDecision(turn_complete_prob=0.1, barge_in_prob=0.0, speech_prob=0.9),
+        assistant_speaking=False,
+    )
+    # Trailing silence after speech must still pass through for turn_complete evaluation
+    tail_arr, _, tail_gated = remote_jev._prepare_step(quiet, assistant_speaking=False)
+    assert tail_gated is None and tail_arr is not None
+
+
+@pytest.mark.asyncio
+async def test_remote_http_tts_cancel_has_zero_pending_task_leak() -> None:
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/health":
+            return httpx.Response(
+                200,
+                json={
+                    "ready": True,
+                    "models": {
+                        "tts": {
+                            "ready": True,
+                            "model_id": "remote-tts",
+                            "sample_rate": 24000,
+                            "supported_voices": ["Serena"],
+                        }
+                    },
+                },
+            )
+        return httpx.Response(200, headers={"X-Sample-Rate": "24000"}, content=b"")
+
+    tts = RemoteHttpTTSBackend(
+        base_url="http://cancel-test.local",
+        transport=httpx.MockTransport(_handler),
+    )
+    try:
+        await tts.aload()
+
+        for cancel_event in (asyncio.Event(), threading.Event()):
+            blocker = asyncio.Event()
+            entered = asyncio.Event()
+
+            async def _blocked_text_stream() -> AsyncIterator[str]:
+                entered.set()
+                await blocker.wait()
+                yield "不会到达的文本。"
+
+            async def _consume() -> None:
+                async for _chunk in tts.synthesize_stream(
+                    _blocked_text_stream(), cancel_event
+                ):
+                    pass
+
+            baseline_tasks = set(asyncio.all_tasks())
+            consumer = asyncio.create_task(_consume())
+            await entered.wait()
+            # Allow synthesize_stream to enter _next_clause() -> await asyncio.wait(...)
+            await asyncio.sleep(0.03)
+
+            consumer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await consumer
+
+            await asyncio.sleep(0)
+            gc.collect()
+            leaked = set(asyncio.all_tasks()) - baseline_tasks
+            assert leaked == set(), f"Leaked pending tasks: {leaked}"
+            assert loop_errors == [], f"Unexpected event loop errors: {loop_errors}"
+    finally:
+        loop.set_exception_handler(prev_handler)
+        await tts.aclose()
+
+
+@pytest.mark.asyncio
+async def test_qwen3_tts_cancel_has_zero_pending_task_leak() -> None:
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: loop_errors.append(ctx))
+
+    tts = Qwen3TTSBackend(warmup=False)
+    tts._loaded = True
+    tts._model = object()
+    try:
+        blocker = asyncio.Event()
+        entered = asyncio.Event()
+        cancel_event = asyncio.Event()
+
+        async def _blocked_text_stream() -> AsyncIterator[str]:
+            entered.set()
+            await blocker.wait()
+            yield "不会到达的文本。"
+
+        async def _consume() -> None:
+            async for _chunk in tts.synthesize_stream(
+                _blocked_text_stream(), cancel_event
+            ):
+                pass
+
+        baseline_tasks = set(asyncio.all_tasks())
+        consumer = asyncio.create_task(_consume())
+        await entered.wait()
+        # Allow synthesize_stream to suspend inside await asyncio.wait({get_task, cancel_watch_task})
+        await asyncio.sleep(0.03)
+
+        consumer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await consumer
+
+        await asyncio.sleep(0)
+        gc.collect()
+        leaked = set(asyncio.all_tasks()) - baseline_tasks
+        assert leaked == set(), f"Leaked pending tasks: {leaked}"
+        assert loop_errors == [], f"Unexpected event loop errors: {loop_errors}"
+
+        # Also verify cancel_event.set() path cleans up cleanly with zero leaks
+        blocker2 = asyncio.Event()
+        entered2 = asyncio.Event()
+        cancel_event2 = asyncio.Event()
+
+        async def _blocked_text_stream2() -> AsyncIterator[str]:
+            entered2.set()
+            await blocker2.wait()
+            yield "不会到达。"
+
+        async def _consume2() -> list[TTSChunk]:
+            return [
+                c
+                async for c in tts.synthesize_stream(
+                    _blocked_text_stream2(), cancel_event2
+                )
+            ]
+
+        baseline_tasks2 = set(asyncio.all_tasks())
+        consumer2 = asyncio.create_task(_consume2())
+        await entered2.wait()
+        await asyncio.sleep(0.03)
+        cancel_event2.set()
+        assert await consumer2 == []
+
+        await asyncio.sleep(0)
+        gc.collect()
+        leaked2 = set(asyncio.all_tasks()) - baseline_tasks2
+        assert leaked2 == set(), f"Leaked pending tasks on cancel_event: {leaked2}"
+        assert loop_errors == [], f"Unexpected event loop errors: {loop_errors}"
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+
+def test_qwen_audio_jev_trailing_silence_zeroes_barge_in_prob_but_settles_backchannel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _SeqVadSession:
+        def __init__(self, probs: list[float]) -> None:
+            self._probs = list(probs)
+            self.resets = 0
+
+        def step_chunk_2560(self, chunk: np.ndarray) -> float:
+            return self._probs.pop(0) if self._probs else 0.0
+
+        def reset(self) -> None:
+            self.resets += 1
+
+    loud = _make_tone(300.0, duration_s=0.16, sr=16000, amp=0.25)
+    quiet = np.zeros(2560, dtype=np.float32)
+
+    # Case 1: trailing silence frame (is_speech=False) must NOT emit non-zero barge_in_prob
+    jev = QwenAudioJevBackend(warmup=False)
+    jev._loaded = True
+    jev._vad_session = _SeqVadSession([0.92, 0.06, 0.04])  # type: ignore[assignment]
+    monkeypatch.setattr(
+        jev,
+        "evaluate_barge_in",
+        lambda _pcm: {
+            "barge_in_prob": 0.84,
+            "is_backchannel": 0.0,
+            "is_non_speech": 0.0,
+            "backchannel_noul": 0.12,
+            "substantive_noul": 0.88,
+            "substantive_choice": 0.72,
+            "backchannel_choice": 0.18,
+            "non_speech_choice": 0.10,
+        },
+    )
+
+    d1 = jev.step(loud, assistant_speaking=True)
+    assert d1.speech_prob == pytest.approx(0.92)
+    assert d1.barge_in_prob == pytest.approx(0.84)
+    assert d1.is_backchannel is False
+
+    # Trailing silence frame 1 & 2: barge_in_prob must be zeroed so silence never starts barge-in
+    d2 = jev.step(quiet, assistant_speaking=True)
+    assert d2.speech_prob == pytest.approx(0.06)
+    assert d2.barge_in_prob == 0.0
+    assert d2.is_backchannel is False
+    assert jev._last_barge_in_prob == 0.0
+
+    d3 = jev.step(quiet, assistant_speaking=True)
+    assert d3.speech_prob == pytest.approx(0.04)
+    assert d3.barge_in_prob == 0.0
+    assert d3.is_backchannel is False
+    assert jev._last_barge_in_prob == 0.0
+
+    # Case 2: trailing silence frame still settles is_backchannel=True while keeping barge_in_prob=0.0
+    jev.reset()
+    jev._vad_session = _SeqVadSession([0.88, 0.05])  # type: ignore[assignment]
+    monkeypatch.setattr(
+        jev,
+        "evaluate_barge_in",
+        lambda _pcm: {
+            "barge_in_prob": 0.16,
+            "is_backchannel": 1.0,
+            "is_non_speech": 0.0,
+            "backchannel_noul": 0.84,
+            "substantive_noul": 0.16,
+            "substantive_choice": 0.10,
+            "backchannel_choice": 0.85,
+            "non_speech_choice": 0.05,
+        },
+    )
+
+    bc1 = jev.step(loud, assistant_speaking=True)
+    assert bc1.is_backchannel is False
+    assert bc1.barge_in_prob == pytest.approx(0.16)
+
+    bc2 = jev.step(quiet, assistant_speaking=True)
+    assert bc2.is_backchannel is True
+    assert bc2.barge_in_prob == 0.0
+    assert jev._last_barge_in_prob == 0.0
+
+
+def test_worker_tts_stream_logs_ttfa_once_on_first_audio_chunk(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fake_tts = _FakeTTS(loaded=True, chunks_per_clause=3)
+    app = create_worker_app(
+        asr=_FakeASR(loaded=True),
+        turn_detector=_StatefulFakeTurnDetector(loaded=True),
+        tts=fake_tts,
+        preload_models=False,
+    )
+    with caplog.at_level(logging.INFO, logger="afterslowly.speech.worker"):
+        with TestClient(app) as client:
+            resp = client.post(
+                "/v1/tts/stream",
+                json={"text": "Hello world.", "voice": "Serena", "speed": 1.25},
+            )
+            assert resp.status_code == 200
+
+            resp_default_speed = client.post(
+                "/v1/tts/stream",
+                json={"text": "你好世界"},
+            )
+            assert resp_default_speed.status_code == 200
+
+    ttfa_logs = [
+        rec.getMessage()
+        for rec in caplog.records
+        if rec.name == "afterslowly.speech.worker"
+        and rec.getMessage().startswith("worker_tts_ttfa ")
+    ]
+    assert len(ttfa_logs) == 2
+    assert "ttfa_ms=" in ttfa_logs[0]
+    assert "chars=12" in ttfa_logs[0]
+    assert "speed=1.25" in ttfa_logs[0]
+    assert "ttfa_ms=" in ttfa_logs[1]
+    assert "chars=4" in ttfa_logs[1]
+    assert "speed=1.00" in ttfa_logs[1]

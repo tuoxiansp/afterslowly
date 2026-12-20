@@ -534,34 +534,44 @@ private struct EphemeralNoticeBadge: View {
     let notice: EphemeralNotice
 
     var body: some View {
-        HStack(alignment: .center, spacing: 6) {
-            Image(systemName: notice.symbolName)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.white.opacity(0.86))
-            Text(notice.text)
-                .font(.system(size: 12, weight: .medium, design: .rounded))
-                .foregroundStyle(Color.white.opacity(0.92))
-                .lineLimit(2)
-                .truncationMode(.tail)
-                .multilineTextAlignment(.leading)
-                .fixedSize(horizontal: false, vertical: true)
+        ZStack(alignment: .trailing) {
+            // Wide feathered dark mist matching subtitles & status whispers — zero pill/bar/border.
+            Ellipse()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color.black.opacity(0.30),
+                            Color.black.opacity(0.12),
+                            Color.black.opacity(0.0),
+                        ],
+                        center: .trailing,
+                        startRadius: 6,
+                        endRadius: 170
+                    )
+                )
+                .frame(width: 310, height: 58)
+                .blur(radius: 18)
+                .offset(x: 26)
+
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: notice.symbolName)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.82))
+                    .shadow(color: .black.opacity(0.72), radius: 5, x: 0, y: 1)
+                    .shadow(color: .black.opacity(0.38), radius: 1.5, x: 0, y: 0.5)
+                Text(notice.text)
+                    .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(Color.white.opacity(0.90))
+                    .lineLimit(2)
+                    .truncationMode(.tail)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .shadow(color: .black.opacity(0.72), radius: 6, x: 0, y: 1)
+                    .shadow(color: .black.opacity(0.40), radius: 1.5, x: 0, y: 0.5)
+            }
+            .frame(maxWidth: 320, alignment: .trailing)
+            .padding(.vertical, 2)
         }
-        .frame(maxWidth: 320, alignment: .trailing)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.black.opacity(0.32))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
-                )
-        )
-        .shadow(color: .black.opacity(0.28), radius: 10, x: 0, y: 4)
     }
 }
 

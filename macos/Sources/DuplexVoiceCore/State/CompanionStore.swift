@@ -819,8 +819,6 @@ public final class CompanionStore {
         switch reason {
         case "silent":
             showEphemeralNotice("已保持静默", symbolName: "speaker.slash", durationSeconds: 1.2)
-        case "empty_transcript":
-            showEphemeralNotice("未听清", symbolName: "ear", durationSeconds: 1.2)
         default:
             break
         }

@@ -25,6 +25,17 @@
 
 目前首发支持 **macOS 14+（Apple Silicon）**，首次本机运行自动下载 ~2 GB 本地 MLX 语音模型。手动安装见 [INSTALL.md](INSTALL.md)，预编译安装包见 [GitHub Releases](https://github.com/tuoxiansp/afterslowly/releases/latest)。
 
+## 模型与作者当前配置
+
+After Slowly 没有把任何语音模型或大模型写死在核心里——全部 5 个槽位（`asr`、`turn_detector`、`tts`、`agent`、`worker`）均可插拔。**实际跑什么模型，完全由用户侧的 Agent 根据你的执行环境决定。**
+
+作为参考，作者当前日常在用的配置（语音三件套从本机卸载到局域网 Mac mini）：
+
+- **语音识别（ASR）**：[`mlx-community/Qwen3-ASR-0.6B-8bit`](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit)（Apache 2.0）
+- **话轮与打断判断**：[`FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny`](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny)（CC BY-NC-SA 4.0，权重限非商业使用）
+- **语音合成（TTS）**：[`mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit)（Apache 2.0）
+- **背后 Agent**：**Antigravity + Helium (Low)**
+
 ## 更多文档
 
 - [INSTALL.md](INSTALL.md) — 安装流程、手动命令与排障

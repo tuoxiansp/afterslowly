@@ -136,11 +136,13 @@ class ASRCapabilities:
 
     supports_streaming: bool = True
     supports_language_hint: bool = True
+    internal_empty_fallback: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "supports_streaming": self.supports_streaming,
             "supports_language_hint": self.supports_language_hint,
+            "internal_empty_fallback": self.internal_empty_fallback,
         }
 
 

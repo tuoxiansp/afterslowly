@@ -966,19 +966,30 @@ class Qwen3TTSBackend(TTSBackend):
                     break
 
                 if cancel_watch_task is not None:
-                    get_task = asyncio.create_task(out_queue.get())
-                    done, _pending = await asyncio.wait(
-                        {get_task, cancel_watch_task},
-                        return_when=asyncio.FIRST_COMPLETED,
+                    get_task: asyncio.Task[TTSChunk | BaseException | None] = (
+                        asyncio.create_task(out_queue.get())
                     )
-                    if cancel_watch_task in done and is_cancelled(cancel_event):
-                        stop_event.set()
+                    try:
+                        done, _pending = await asyncio.wait(
+                            {get_task, cancel_watch_task},
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        if cancel_watch_task in done or should_stop():
+                            stop_event.set()
+                            if get_task in done:
+                                with contextlib.suppress(
+                                    asyncio.CancelledError, Exception
+                                ):
+                                    get_task.result()
+                            break
+                        item = get_task.result()
+                    finally:
                         if not get_task.done():
                             get_task.cancel()
-                            with contextlib.suppress(asyncio.CancelledError):
+                            with contextlib.suppress(
+                                asyncio.CancelledError, Exception
+                            ):
                                 await get_task
-                        break
-                    item = get_task.result()
                 else:
                     try:
                         item = await asyncio.wait_for(out_queue.get(), timeout=0.02)
@@ -1006,14 +1017,16 @@ class Qwen3TTSBackend(TTSBackend):
                 )
         finally:
             stop_event.set()
-            if cancel_watch_task is not None and not cancel_watch_task.done():
-                cancel_watch_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await cancel_watch_task
-            if not feeder_task.done():
-                feeder_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await feeder_task
+            pending_tasks = [
+                task
+                for task in (cancel_watch_task, feeder_task)
+                if task is not None and not task.done()
+            ]
+            for task in pending_tasks:
+                task.cancel()
+            for task in pending_tasks:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
             clause_queue.put(None)
 
 

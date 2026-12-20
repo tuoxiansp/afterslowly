@@ -207,9 +207,13 @@ class DuplexEngine:
         self._utterance_speech_ms: float = 0.0
         self._silence_ms_since_speech: float = 0.0
         self._consecutive_turn_complete_steps: int = 0
-        self._asr_pending_chunks: list[np.ndarray] = []
+        self._listening_epoch: int = 0
         self._asr_partial_accum_ms: float = 0.0
         self._asr_partial_task: asyncio.Task[None] | None = None
+
+        # Streaming ASR cursor state (STRICTLY protected by self._asr_lock)
+        self._asr_stream_epoch: int = -1
+        self._asr_fed_samples: int = 0
 
         # Speaking / barge-in counters & interrupting-speech capture buffer
         self._speaking_audio_ms: float = 0.0
@@ -228,10 +232,13 @@ class DuplexEngine:
         self._tts_lock = tts_lock or asyncio.Lock()
         self._agent_lock = agent_lock or asyncio.Lock()
 
-        # Unsent-utterance coalescing queue
+        # Unsent-utterance coalescing queue (bounded latest-N + TTL, never rejects)
         self._pending_unsent_texts: list[str] = []
         self._pending_unsent_ids: list[int] = []
+        self._pending_unsent_timestamps: list[float] = []
         self._pending_unsent_seq: int = 0
+        self._pending_unsent_max_items: int = 3
+        self._pending_unsent_ttl_s: float = 30.0
         self._last_cancel_reason: str | None = None
 
         # Proactive report & agent task-update scheduling
@@ -268,6 +275,7 @@ class DuplexEngine:
 
     @property
     def pending_unsent_texts(self) -> list[str]:
+        self._prune_unsent_texts()
         return list(self._pending_unsent_texts)
 
     @property
@@ -293,7 +301,11 @@ class DuplexEngine:
             logger.exception("Error resetting TurnDetectorBackend on session start")
         try:
             async with self._asr_lock:
-                await self.asr.areset()
+                try:
+                    await self.asr.areset()
+                finally:
+                    self._asr_stream_epoch = -1
+                    self._asr_fed_samples = 0
         except Exception:
             logger.exception("Error resetting ASRBackend on session start")
 
@@ -394,7 +406,11 @@ class DuplexEngine:
         async with self._jev_lock:
             await self.jev.areset()
         async with self._asr_lock:
-            await self.asr.areset()
+            try:
+                await self.asr.areset()
+            finally:
+                self._asr_stream_epoch = -1
+                self._asr_fed_samples = 0
         async with self._tts_lock:
             self.tts.reset()
         if reset_history:
@@ -912,18 +928,14 @@ class DuplexEngine:
         th = self.thresholds
         self._append_utterance_chunk(chunk)
 
-        is_speech = decision.speech_prob >= th.speech_start_threshold or rms >= th.rms_energy_floor
+        is_speech = decision.speech_prob >= th.speech_start_threshold
         if is_speech:
             self._utterance_speech_ms += chunk_ms
             self._silence_ms_since_speech = 0.0
         else:
             self._silence_ms_since_speech += chunk_ms
 
-        self._asr_partial_accum_ms += chunk_ms
-        if self._asr_partial_accum_ms >= th.asr_partial_interval_ms:
-            self._asr_partial_accum_ms = 0.0
-            self._schedule_partial_asr()
-
+        max_samples = int(self.config.max_utterance_seconds * self.sample_rate)
         if self._utterance_speech_ms >= th.min_speech_ms:
             if (
                 decision.turn_complete_prob >= th.turn_complete_high_threshold
@@ -935,7 +947,6 @@ class DuplexEngine:
             else:
                 self._consecutive_turn_complete_steps = 0
 
-            max_samples = int(self.config.max_utterance_seconds * self.sample_rate)
             if self._consecutive_turn_complete_steps >= th.turn_complete_confirm_steps:
                 await self._finalize_listening_turn(reason="jev_turn_complete")
                 return
@@ -945,6 +956,21 @@ class DuplexEngine:
             if self._utterance_samples >= max_samples:
                 await self._finalize_listening_turn(reason="max_utterance_cap")
                 return
+        else:
+            if (
+                self._silence_ms_since_speech >= th.silence_fallback_ms
+                or self._utterance_samples >= max_samples
+            ):
+                self._reset_listening_buffers()
+                async with self._jev_lock:
+                    await self.jev.areset()
+                await self._set_state(DuplexState.IDLE, reason="short_speech_timeout")
+                return
+
+        self._asr_partial_accum_ms += chunk_ms
+        if self._asr_partial_accum_ms >= th.asr_partial_interval_ms:
+            self._asr_partial_accum_ms = 0.0
+            self._schedule_partial_asr()
 
     async def _handle_assistant_active_frame(
         self,
@@ -955,7 +981,8 @@ class DuplexEngine:
     ) -> None:
         th = self.thresholds
         is_candidate_speech = (
-            decision.speech_prob >= th.speech_start_threshold or rms >= th.rms_energy_floor
+            decision.speech_prob >= th.speech_start_threshold
+            and rms >= th.rms_energy_floor
         )
         if is_candidate_speech:
             if not self._barge_candidate_chunks:
@@ -974,8 +1001,10 @@ class DuplexEngine:
                 self._barge_candidate_silence_ms = 0.0
 
         if self._state == DuplexState.SPEAKING:
+            in_grace = self._speaking_audio_ms < th.barge_in_grace_ms
             self._speaking_audio_ms += chunk_ms
-            if self._speaking_audio_ms < th.barge_in_grace_ms:
+            if in_grace:
+                self._consecutive_barge_in_steps = 0
                 return
 
         if decision.is_backchannel:
@@ -984,14 +1013,30 @@ class DuplexEngine:
             self._barge_candidate_silence_ms = 0.0
             return
 
-        if decision.barge_in_prob >= th.barge_in_high_threshold:
-            self._consecutive_barge_in_steps = th.barge_in_confirm_steps
-        elif decision.barge_in_prob >= th.barge_in_threshold:
-            self._consecutive_barge_in_steps += 1
-        else:
+        has_valid_barge_speech = (
+            decision.speech_prob >= th.speech_start_threshold
+            and rms >= th.rms_energy_floor
+        )
+        if not has_valid_barge_speech:
             self._consecutive_barge_in_steps = 0
+            return
 
-        if self._consecutive_barge_in_steps >= th.barge_in_confirm_steps:
+        if self._state == DuplexState.THINKING:
+            required_steps = max(3, th.barge_in_confirm_steps)
+            if decision.barge_in_prob >= th.barge_in_threshold:
+                self._consecutive_barge_in_steps += 1
+            else:
+                self._consecutive_barge_in_steps = 0
+        else:
+            required_steps = th.barge_in_confirm_steps
+            if decision.barge_in_prob >= th.barge_in_high_threshold:
+                self._consecutive_barge_in_steps = required_steps
+            elif decision.barge_in_prob >= th.barge_in_threshold:
+                self._consecutive_barge_in_steps += 1
+            else:
+                self._consecutive_barge_in_steps = 0
+
+        if self._consecutive_barge_in_steps >= required_steps:
             await self._trigger_barge_in(decision, trigger_chunk=chunk, reason="jev_barge_in")
 
     async def _trigger_barge_in(
@@ -1056,39 +1101,68 @@ class DuplexEngine:
     def _append_utterance_chunk(self, chunk: np.ndarray) -> None:
         self._utterance_chunks.append(chunk)
         self._utterance_samples += int(chunk.shape[0])
-        self._asr_pending_chunks.append(chunk)
 
     def _schedule_partial_asr(self) -> None:
-        if not self._asr_pending_chunks:
+        if not self.asr.capabilities.supports_streaming:
+            return
+        if not self._utterance_chunks:
             return
         if self._asr_partial_task is not None and not self._asr_partial_task.done():
             return
-        pending = self._asr_pending_chunks
-        self._asr_pending_chunks = []
-        audio = np.concatenate(pending) if len(pending) > 1 else pending[0]
-        turn_id = self._turn_id
+        epoch = self._listening_epoch
+        chunks_snapshot = tuple(self._utterance_chunks)
         self._asr_partial_task = asyncio.create_task(
-            self._run_partial_asr(turn_id, audio),
+            self._run_partial_asr(epoch, chunks_snapshot),
             name=f"duplex-asr-partial-{self.session_id}",
         )
 
-    async def _run_partial_asr(self, turn_id: int, audio: np.ndarray) -> None:
+    async def _run_partial_asr(
+        self,
+        epoch: int,
+        chunks_snapshot: tuple[np.ndarray, ...],
+    ) -> None:
+        turn_id = self._turn_id
         try:
             async with self._asr_lock:
-                if self._state != DuplexState.LISTENING or turn_id != self._turn_id:
+                if self._state != DuplexState.LISTENING or epoch != self._listening_epoch:
+                    return
+                turn_id = self._turn_id
+                if self._asr_stream_epoch != epoch:
+                    self._asr_stream_epoch = -1
+                    self._asr_fed_samples = 0
+                    await self.asr.areset()
+                    self._asr_stream_epoch = epoch
+                    self._asr_fed_samples = 0
+                if not chunks_snapshot:
+                    return
+                full = (
+                    np.concatenate(chunks_snapshot)
+                    if len(chunks_snapshot) > 1
+                    else chunks_snapshot[0]
+                )
+                if self._asr_fed_samples >= full.size:
+                    return
+                delta = full[self._asr_fed_samples :]
+                if delta.size == 0:
                     return
                 t0 = time.perf_counter()
-                res: ASRResult = await self.asr.atranscribe_chunk(
-                    audio,
-                    sample_rate=self.sample_rate,
-                    is_final=False,
-                    language=self.config.asr_language,
-                )
+                try:
+                    res: ASRResult = await self.asr.atranscribe_chunk(
+                        delta,
+                        sample_rate=self.sample_rate,
+                        is_final=False,
+                        language=self.config.asr_language,
+                    )
+                except BaseException:
+                    self._asr_stream_epoch = -1
+                    self._asr_fed_samples = 0
+                    raise
+                self._asr_fed_samples += int(delta.size)
                 self.metrics.asr_partial_ms = (
                     res.latency_ms if res.latency_ms > 0 else (time.perf_counter() - t0) * 1000.0
                 )
             text = res.text.strip()
-            if self._state == DuplexState.LISTENING and turn_id == self._turn_id and text:
+            if self._state == DuplexState.LISTENING and epoch == self._listening_epoch and text:
                 await self._emit(
                     {
                         "type": "transcript",
@@ -1106,15 +1180,10 @@ class DuplexEngine:
 
     async def _finalize_listening_turn(self, *, reason: str) -> None:
         turn_trigger_ts = time.perf_counter()
-        remaining = self._asr_pending_chunks
+        listening_epoch = self._listening_epoch
         full_chunks = self._utterance_chunks
         self._reset_listening_buffers()
 
-        remaining_audio = (
-            np.concatenate(remaining)
-            if len(remaining) > 1
-            else (remaining[0] if remaining else np.empty(0, dtype=np.float32))
-        )
         full_audio = (
             np.concatenate(full_chunks)
             if len(full_chunks) > 1
@@ -1136,7 +1205,7 @@ class DuplexEngine:
         self._response_task = asyncio.create_task(
             self._run_asr_then_response(
                 turn_id=turn_id,
-                remaining_audio=remaining_audio,
+                listening_epoch=listening_epoch,
                 full_audio=full_audio,
                 cancel_event=cancel_event,
                 turn_trigger_ts=turn_trigger_ts,
@@ -1148,35 +1217,46 @@ class DuplexEngine:
         self,
         *,
         turn_id: int,
-        remaining_audio: np.ndarray,
+        listening_epoch: int,
         full_audio: np.ndarray,
         cancel_event: asyncio.Event,
         turn_trigger_ts: float,
     ) -> None:
-        has_audio = full_audio.size > 0 or remaining_audio.size > 0
+        utterance_ms = (
+            (full_audio.size / self.sample_rate) * 1000.0 if self.sample_rate > 0 else 0.0
+        )
+        asr_lock_wait_ms = 0.0
+        asr_rpc_ms = 0.0
+        asr_fallback = False
+        handed_off_to_dialogue = False
+        outcome = "completed"
+        has_audio = full_audio.size > 0
         try:
             user_text = ""
             if has_audio:
+                asr_caps = self.asr.capabilities
+                supports_streaming = bool(asr_caps.supports_streaming)
+                internal_empty_fallback = bool(asr_caps.internal_empty_fallback)
+
+                lock_wait_t0 = time.perf_counter()
                 async with self._asr_lock:
-                    asr_reset_done = False
+                    asr_lock_wait_ms = (time.perf_counter() - lock_wait_t0) * 1000.0
+
+                    if cancel_event.is_set() or turn_id != self._turn_id:
+                        if self._asr_stream_epoch == listening_epoch:
+                            try:
+                                with contextlib.suppress(asyncio.CancelledError, Exception):
+                                    await self.asr.areset()
+                            finally:
+                                self._asr_stream_epoch = -1
+                                self._asr_fed_samples = 0
+                        outcome = "cancelled"
+                        return
+
                     asr_task: asyncio.Task[ASRResult] | None = None
                     try:
-                        if cancel_event.is_set() or turn_id != self._turn_id:
-                            await self.asr.areset()
-                            asr_reset_done = True
-                            return
                         t0 = time.perf_counter()
-                        asr_task = asyncio.create_task(
-                            self.asr.atranscribe_chunk(
-                                remaining_audio,
-                                sample_rate=self.sample_rate,
-                                is_final=True,
-                                language=self.config.asr_language,
-                            )
-                        )
-                        res = await asyncio.shield(asr_task)
-                        asr_task = None
-                        if not res.text.strip() and full_audio.size > 0 and not cancel_event.is_set():
+                        if not supports_streaming:
                             asr_task = asyncio.create_task(
                                 self.asr.atranscribe(
                                     full_audio,
@@ -1186,14 +1266,50 @@ class DuplexEngine:
                             )
                             res = await asyncio.shield(asr_task)
                             asr_task = None
+                        else:
+                            if self._asr_stream_epoch != listening_epoch:
+                                self._asr_stream_epoch = -1
+                                self._asr_fed_samples = 0
+                                await self.asr.areset()
+                                self._asr_stream_epoch = listening_epoch
+                                self._asr_fed_samples = 0
+                            fed = min(self._asr_fed_samples, int(full_audio.size))
+                            remaining_audio = full_audio[fed:]
+                            asr_task = asyncio.create_task(
+                                self.asr.atranscribe_chunk(
+                                    remaining_audio,
+                                    sample_rate=self.sample_rate,
+                                    is_final=True,
+                                    language=self.config.asr_language,
+                                )
+                            )
+                            res = await asyncio.shield(asr_task)
+                            asr_task = None
+                            self._asr_fed_samples = fed + int(remaining_audio.size)
+
+                            if (
+                                not res.text.strip()
+                                and not internal_empty_fallback
+                                and full_audio.size > 0
+                                and not cancel_event.is_set()
+                            ):
+                                asr_fallback = True
+                                asr_task = asyncio.create_task(
+                                    self.asr.atranscribe(
+                                        full_audio,
+                                        sample_rate=self.sample_rate,
+                                        language=self.config.asr_language,
+                                    )
+                                )
+                                res = await asyncio.shield(asr_task)
+                                asr_task = None
+
+                        asr_rpc_ms = (time.perf_counter() - t0) * 1000.0
                         self.metrics.asr_final_ms = (
-                            res.latency_ms
-                            if res.latency_ms > 0
-                            else (time.perf_counter() - t0) * 1000.0
+                            res.latency_ms if res.latency_ms > 0 else asr_rpc_ms
                         )
-                        await self.asr.areset()
-                        asr_reset_done = True
                     except asyncio.CancelledError:
+                        outcome = "cancelled"
                         should_salvage = (
                             self._running
                             and self._last_cancel_reason not in ("reset", "session_stop", "cancel")
@@ -1219,17 +1335,19 @@ class DuplexEngine:
                                     asr_task.cancel()
                                     with contextlib.suppress(asyncio.CancelledError, Exception):
                                         await asr_task
-                        if not asr_reset_done:
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await self.asr.areset()
                         raise
                     finally:
-                        if not asr_reset_done:
-                            with contextlib.suppress(asyncio.CancelledError, Exception):
-                                await self.asr.areset()
+                        if supports_streaming and self._asr_stream_epoch == listening_epoch:
+                            try:
+                                with contextlib.suppress(asyncio.CancelledError, Exception):
+                                    await self.asr.areset()
+                            finally:
+                                self._asr_stream_epoch = -1
+                                self._asr_fed_samples = 0
 
                 user_text = res.text.strip()
                 if cancel_event.is_set() or turn_id != self._turn_id:
+                    outcome = "cancelled"
                     if (
                         user_text
                         and self._running
@@ -1250,25 +1368,34 @@ class DuplexEngine:
                 await self._emit_debug_metrics()
 
             if not user_text:
+                outcome = "empty_transcript"
                 if turn_id == self._turn_id and self._state == DuplexState.THINKING:
                     await self._set_state(DuplexState.IDLE, reason="empty_transcript")
                 return
 
             self._enqueue_unsent_text(user_text, turn_id=turn_id)
             if cancel_event.is_set() or turn_id != self._turn_id:
+                outcome = "cancelled"
                 return
             if self._active_turn and self._active_turn.turn_id == turn_id:
                 self._active_turn.user_text = user_text
 
+            handed_off_to_dialogue = True
             await self._run_dialogue_and_tts(
                 turn_id=turn_id,
                 user_text=user_text,
                 cancel_event=cancel_event,
                 turn_trigger_ts=turn_trigger_ts,
+                utterance_ms=utterance_ms,
+                asr_lock_wait_ms=asr_lock_wait_ms,
+                asr_rpc_ms=asr_rpc_ms,
+                asr_fallback=asr_fallback,
             )
         except asyncio.CancelledError:
+            outcome = "cancelled"
             raise
         except Exception as exc:
+            outcome = "error"
             logger.exception("Turn pipeline failed (turn_id=%s)", turn_id)
             await self._emit_error("TURN_PIPELINE_ERROR", str(exc), turn_id=turn_id)
             if turn_id == self._turn_id and self._state in (
@@ -1276,6 +1403,17 @@ class DuplexEngine:
                 DuplexState.SPEAKING,
             ):
                 await self._set_state(DuplexState.IDLE, reason="turn_error")
+        finally:
+            if not handed_off_to_dialogue:
+                self._log_turn_metrics(
+                    turn_id=turn_id,
+                    outcome=outcome,
+                    utterance_ms=utterance_ms,
+                    asr_lock_wait_ms=asr_lock_wait_ms,
+                    asr_rpc_ms=asr_rpc_ms,
+                    asr_fallback=asr_fallback,
+                    e2e_ms=(time.perf_counter() - turn_trigger_ts) * 1000.0,
+                )
 
     async def _run_dialogue_and_tts(
         self,
@@ -1285,6 +1423,10 @@ class DuplexEngine:
         cancel_event: asyncio.Event,
         turn_trigger_ts: float,
         proactive_report: ProactiveReport | None = None,
+        utterance_ms: float = 0.0,
+        asr_lock_wait_ms: float = 0.0,
+        asr_rpc_ms: float = 0.0,
+        asr_fallback: bool = False,
     ) -> None:
         clause_queue: asyncio.Queue[str | None] = asyncio.Queue()
         chunker = ClauseChunker(
@@ -1295,6 +1437,7 @@ class DuplexEngine:
         )
 
         llm_start_ts = time.perf_counter()
+        first_token_ts: float | None = None
         llm_ttft_ms: float | None = None
         first_clause_ts: float | None = None
         tts_ttfa_ms: float | None = None
@@ -1303,6 +1446,7 @@ class DuplexEngine:
         total_audio_ms = 0.0
         tts_started_at: float | None = None
         llm_silent = False
+        pipeline_error = False
         effective_user_text = user_text
 
         async def _static_proactive_stream(text: str) -> AsyncIterator[AgentChunk]:
@@ -1315,9 +1459,10 @@ class DuplexEngine:
                 yield AgentChunk(text=cleaned, is_final=True, latency_ms=0.0)
 
         async def _push_delta(delta: str, latency_ms: float) -> None:
-            nonlocal llm_ttft_ms, first_clause_ts
+            nonlocal first_token_ts, llm_ttft_ms, first_clause_ts
             now = time.perf_counter()
             if llm_ttft_ms is None:
+                first_token_ts = now
                 llm_ttft_ms = latency_ms if latency_ms > 0 else (now - llm_start_ts) * 1000.0
                 self.metrics.llm_ttft_ms = llm_ttft_ms
             generated_parts.append(delta)
@@ -1329,7 +1474,7 @@ class DuplexEngine:
                 await clause_queue.put(clause)
 
         async def _llm_producer() -> None:
-            nonlocal first_clause_ts, llm_silent, effective_user_text
+            nonlocal first_clause_ts, llm_silent, pipeline_error, effective_user_text
             try:
                 async with self._agent_lock:
                     if cancel_event.is_set() or turn_id != self._turn_id:
@@ -1388,6 +1533,7 @@ class DuplexEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                pipeline_error = True
                 logger.exception("[session=%s turn=%d] DialogueAgent streaming failed", self.session_id, turn_id)
                 await self._emit_error("AGENT_STREAM_ERROR", str(exc), turn_id=turn_id)
             finally:
@@ -1418,27 +1564,29 @@ class DuplexEngine:
             if cancel_event.is_set() or turn_id != self._turn_id:
                 return None
             get_task: asyncio.Task[str | None] = asyncio.create_task(clause_queue.get())
+            closing = False
             try:
                 done, _ = await asyncio.wait(
                     {get_task, cancel_wait},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 if cancel_wait in done:
-                    if not get_task.done():
-                        get_task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await get_task
                     return None
                 return get_task.result()
-            except asyncio.CancelledError:
+            except GeneratorExit:
+                closing = True
                 if not get_task.done():
                     get_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await get_task
                 raise
+            finally:
+                if not get_task.done():
+                    get_task.cancel()
+                    if not closing:
+                        with contextlib.suppress(asyncio.CancelledError, Exception):
+                            await get_task
 
         async def _tts_consumer() -> None:
-            nonlocal tts_ttfa_ms, tts_seq, total_audio_ms, tts_started_at
+            nonlocal tts_ttfa_ms, tts_seq, total_audio_ms, tts_started_at, pipeline_error
             cancel_wait: asyncio.Task[bool] = asyncio.create_task(cancel_event.wait())
             try:
                 first_clause = await _next_clause_or_cancel(cancel_wait)
@@ -1486,6 +1634,8 @@ class DuplexEngine:
                                 self.metrics.tts_ttfa_ms = tts_ttfa_ms
                                 self.metrics.e2e_turn_to_audio_ms = (now - turn_trigger_ts) * 1000.0
                                 tts_started_at = now
+                                self._speaking_audio_ms = 0.0
+                                self._consecutive_barge_in_steps = 0
                                 if self._active_turn and self._active_turn.turn_id == turn_id:
                                     self._active_turn.tts_started_at = now
                                 await self._set_state(DuplexState.SPEAKING, reason="tts_first_audio")
@@ -1555,6 +1705,7 @@ class DuplexEngine:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                pipeline_error = True
                 logger.exception("[session=%s turn=%d] TTSBackend streaming failed", self.session_id, turn_id)
                 await self._emit_error("TTS_STREAM_ERROR", str(exc), turn_id=turn_id)
             finally:
@@ -1566,63 +1717,95 @@ class DuplexEngine:
         llm_task = asyncio.create_task(_llm_producer(), name=f"duplex-llm-{turn_id}")
         tts_task = asyncio.create_task(_tts_consumer(), name=f"duplex-tts-{turn_id}")
         try:
-            await asyncio.gather(llm_task, tts_task)
-        except asyncio.CancelledError:
-            cancel_event.set()
-            for t in (llm_task, tts_task):
-                if not t.done():
-                    t.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.gather(llm_task, tts_task, return_exceptions=True)
-            raise
+            try:
+                await asyncio.gather(llm_task, tts_task)
+            except asyncio.CancelledError:
+                cancel_event.set()
+                for t in (llm_task, tts_task):
+                    if not t.done():
+                        t.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.gather(llm_task, tts_task, return_exceptions=True)
+                raise
 
-        full_text = "".join(generated_parts).strip()
-        if not llm_silent:
-            self._append_dialogue_jsonl(
-                turn_id=turn_id,
-                user_text="" if proactive_report is not None else effective_user_text,
-                assistant_text=full_text,
-                cancelled=cancel_event.is_set(),
-                proactive=proactive_report is not None,
-            )
-            await self._emit(
-                {
-                    "type": "tts_done",
-                    "turn_id": turn_id,
-                    "cancelled": cancel_event.is_set(),
-                }
-            )
-            await self._emit_debug_metrics()
-
-        if cancel_event.is_set() or turn_id != self._turn_id:
-            return
-
-        if self._state == DuplexState.SPEAKING and tts_started_at is not None:
-            elapsed_ms = (time.perf_counter() - tts_started_at) * 1000.0
-            remaining_ms = max(0.0, total_audio_ms - elapsed_ms)
-            if remaining_ms > 50.0:
-                self._playback_wait_task = asyncio.create_task(
-                    self._wait_for_playback_tail(turn_id, (remaining_ms + 200.0) / 1000.0),
-                    name=f"duplex-playback-tail-{turn_id}",
+            full_text = "".join(generated_parts).strip()
+            if not llm_silent:
+                self._append_dialogue_jsonl(
+                    turn_id=turn_id,
+                    user_text="" if proactive_report is not None else effective_user_text,
+                    assistant_text=full_text,
+                    cancelled=cancel_event.is_set(),
+                    proactive=proactive_report is not None,
                 )
+                await self._emit(
+                    {
+                        "type": "tts_done",
+                        "turn_id": turn_id,
+                        "cancelled": cancel_event.is_set(),
+                    }
+                )
+                await self._emit_debug_metrics()
+
+            if cancel_event.is_set() or turn_id != self._turn_id:
                 return
 
-        if turn_id == self._turn_id and self._state in (
-            DuplexState.THINKING,
-            DuplexState.SPEAKING,
-        ):
-            async with self._jev_lock:
-                await self.jev.areset()
-            self._consecutive_barge_in_steps = 0
-            self._speaking_audio_ms = 0.0
-            if self._barge_candidate_chunks:
-                captured = list(self._barge_candidate_chunks)
-                self._barge_candidate_chunks.clear()
-                self._barge_candidate_silence_ms = 0.0
-                await self._seed_listening_from_frames(captured, reason="post_turn_continuation")
+            if self._state == DuplexState.SPEAKING and tts_started_at is not None:
+                elapsed_ms = (time.perf_counter() - tts_started_at) * 1000.0
+                remaining_ms = max(0.0, total_audio_ms - elapsed_ms)
+                if remaining_ms > 50.0:
+                    self._playback_wait_task = asyncio.create_task(
+                        self._wait_for_playback_tail(turn_id, (remaining_ms + 200.0) / 1000.0),
+                        name=f"duplex-playback-tail-{turn_id}",
+                    )
+                    return
+
+            if turn_id == self._turn_id and self._state in (
+                DuplexState.THINKING,
+                DuplexState.SPEAKING,
+            ):
+                async with self._jev_lock:
+                    await self.jev.areset()
+                self._consecutive_barge_in_steps = 0
+                self._speaking_audio_ms = 0.0
+                if self._barge_candidate_chunks:
+                    captured = list(self._barge_candidate_chunks)
+                    self._barge_candidate_chunks.clear()
+                    self._barge_candidate_silence_ms = 0.0
+                    await self._seed_listening_from_frames(captured, reason="post_turn_continuation")
+                else:
+                    reason = "silent" if llm_silent else "response_complete"
+                    await self._set_state(DuplexState.IDLE, reason=reason)
+        finally:
+            if cancel_event.is_set() or turn_id != self._turn_id:
+                outcome = "cancelled"
+            elif pipeline_error and tts_started_at is None:
+                outcome = "error"
+            elif llm_silent:
+                outcome = "silent"
             else:
-                reason = "silent" if llm_silent else "response_complete"
-                await self._set_state(DuplexState.IDLE, reason=reason)
+                outcome = "completed"
+            clause_wait_ms = (
+                max(0.0, (first_clause_ts - first_token_ts) * 1000.0)
+                if first_clause_ts is not None and first_token_ts is not None
+                else 0.0
+            )
+            e2e_ms = (
+                (tts_started_at - turn_trigger_ts) * 1000.0
+                if tts_started_at is not None
+                else (time.perf_counter() - turn_trigger_ts) * 1000.0
+            )
+            self._log_turn_metrics(
+                turn_id=turn_id,
+                outcome=outcome,
+                utterance_ms=utterance_ms,
+                asr_lock_wait_ms=asr_lock_wait_ms,
+                asr_rpc_ms=asr_rpc_ms,
+                asr_fallback=asr_fallback,
+                llm_ttft_ms=llm_ttft_ms or 0.0,
+                clause_wait_ms=clause_wait_ms,
+                tts_ttfa_ms=tts_ttfa_ms or 0.0,
+                e2e_ms=e2e_ms,
+            )
 
     async def _wait_for_playback_tail(self, turn_id: int, delay_s: float) -> None:
         try:
@@ -1639,17 +1822,48 @@ class DuplexEngine:
     # Cancellation, unsent queue, logging & state helpers
     # ------------------------------------------------------------------
 
+    def _prune_unsent_texts(self, now: float | None = None) -> None:
+        if not self._pending_unsent_texts:
+            return
+        now_ts = time.monotonic() if now is None else now
+        if self._pending_unsent_ttl_s > 0:
+            keep_ids: list[int] = []
+            keep_texts: list[str] = []
+            keep_ts: list[float] = []
+            for sid, txt, ts in zip(
+                self._pending_unsent_ids,
+                self._pending_unsent_texts,
+                self._pending_unsent_timestamps,
+            ):
+                if (now_ts - ts) <= self._pending_unsent_ttl_s:
+                    keep_ids.append(sid)
+                    keep_texts.append(txt)
+                    keep_ts.append(ts)
+            if len(keep_ids) != len(self._pending_unsent_ids):
+                self._pending_unsent_ids = keep_ids
+                self._pending_unsent_texts = keep_texts
+                self._pending_unsent_timestamps = keep_ts
+        if self._pending_unsent_max_items > 0 and len(self._pending_unsent_texts) > self._pending_unsent_max_items:
+            keep_n = self._pending_unsent_max_items
+            self._pending_unsent_ids = self._pending_unsent_ids[-keep_n:]
+            self._pending_unsent_texts = self._pending_unsent_texts[-keep_n:]
+            self._pending_unsent_timestamps = self._pending_unsent_timestamps[-keep_n:]
+
     def _enqueue_unsent_text(self, text: str, *, turn_id: int) -> int:
         cleaned = (text or "").strip()
         if not cleaned:
             return self._pending_unsent_seq
+        now_ts = time.monotonic()
         self._pending_unsent_seq += 1
         seq_id = self._pending_unsent_seq
         self._pending_unsent_ids.append(seq_id)
         self._pending_unsent_texts.append(cleaned)
+        self._pending_unsent_timestamps.append(now_ts)
+        self._prune_unsent_texts(now_ts)
         return seq_id
 
     def _coalesce_unsent_batch(self, fallback_text: str) -> tuple[str, int]:
+        self._prune_unsent_texts()
         if self._pending_unsent_texts:
             return "\n".join(self._pending_unsent_texts), self._pending_unsent_ids[-1]
         return (fallback_text or "").strip(), 0
@@ -1659,21 +1873,60 @@ class DuplexEngine:
             return 0
         keep_ids: list[int] = []
         keep_texts: list[str] = []
+        keep_ts: list[float] = []
         removed = 0
-        for sid, txt in zip(self._pending_unsent_ids, self._pending_unsent_texts):
+        for sid, txt, ts in zip(
+            self._pending_unsent_ids,
+            self._pending_unsent_texts,
+            self._pending_unsent_timestamps,
+        ):
             if sid <= up_to_seq:
                 removed += 1
             else:
                 keep_ids.append(sid)
                 keep_texts.append(txt)
+                keep_ts.append(ts)
         if removed:
             self._pending_unsent_ids = keep_ids
             self._pending_unsent_texts = keep_texts
+            self._pending_unsent_timestamps = keep_ts
         return removed
 
     def _clear_unsent_texts(self, *, reason: str) -> None:
         self._pending_unsent_ids.clear()
         self._pending_unsent_texts.clear()
+        self._pending_unsent_timestamps.clear()
+
+    def _log_turn_metrics(
+        self,
+        *,
+        turn_id: int,
+        outcome: str,
+        utterance_ms: float = 0.0,
+        asr_lock_wait_ms: float = 0.0,
+        asr_rpc_ms: float = 0.0,
+        asr_fallback: bool = False,
+        llm_ttft_ms: float = 0.0,
+        clause_wait_ms: float = 0.0,
+        tts_ttfa_ms: float = 0.0,
+        e2e_ms: float = 0.0,
+    ) -> None:
+        logger.info(
+            "[session=%s turn=%d] turn_metrics outcome=%s utterance_ms=%.0f "
+            "asr_lock_wait_ms=%.1f asr_rpc_ms=%.1f asr_fallback=%s "
+            "llm_ttft_ms=%.1f clause_wait_ms=%.1f tts_ttfa_ms=%.1f e2e_ms=%.1f",
+            self.session_id,
+            turn_id,
+            outcome,
+            utterance_ms,
+            asr_lock_wait_ms,
+            asr_rpc_ms,
+            asr_fallback,
+            llm_ttft_ms,
+            clause_wait_ms,
+            tts_ttfa_ms,
+            e2e_ms,
+        )
 
     def _notify_agent_interruption(
         self,
@@ -1818,12 +2071,12 @@ class DuplexEngine:
             logger.warning("Failed appending to %s", self._dialogue_file, exc_info=True)
 
     def _reset_listening_buffers(self) -> None:
+        self._listening_epoch += 1
         self._utterance_chunks = []
         self._utterance_samples = 0
         self._utterance_speech_ms = 0.0
         self._silence_ms_since_speech = 0.0
         self._consecutive_turn_complete_steps = 0
-        self._asr_pending_chunks = []
         self._asr_partial_accum_ms = 0.0
 
     def _reset_local_buffers(self) -> None:

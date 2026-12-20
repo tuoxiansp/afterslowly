@@ -67,13 +67,25 @@ def pack_tts_audio_frame(
 def configure_logging(level: int | str | None = None) -> None:
     raw = level if level is not None else os.environ.get("DUPLEX_LOG_LEVEL", "INFO")
     resolved = getattr(logging, raw.strip().upper(), logging.INFO) if isinstance(raw, str) else int(raw)
-    pkg = logging.getLogger("afterslowly")
-    pkg.setLevel(resolved)
-    if not any(isinstance(h, logging.StreamHandler) for h in (*pkg.handlers, *logging.getLogger().handlers)):
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setLevel(resolved)
-        handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
-        pkg.addHandler(handler)
+    root_has_stream = any(isinstance(h, logging.StreamHandler) for h in logging.getLogger().handlers)
+    shared_handler: logging.StreamHandler[Any] | None = None
+    for logger_name in ("afterslowly", "connectors"):
+        target = logging.getLogger(logger_name)
+        target.setLevel(resolved)
+        if root_has_stream:
+            continue
+        existing = [h for h in target.handlers if isinstance(h, logging.StreamHandler)]
+        if existing:
+            for h in existing:
+                h.setLevel(resolved)
+            if shared_handler is None:
+                shared_handler = existing[0]
+        else:
+            if shared_handler is None:
+                shared_handler = logging.StreamHandler(sys.stdout)
+                shared_handler.setLevel(resolved)
+                shared_handler.setFormatter(logging.Formatter(LOG_FORMAT, datefmt=LOG_DATEFMT))
+            target.addHandler(shared_handler)
 
 
 def _build_cors_origins(port: int, extra_origins: list[str] | None = None) -> list[str]:

@@ -509,12 +509,15 @@ final class CompanionStoreTests: XCTestCase {
     }
 
     @MainActor
-    func testSilentAndEmptyTranscriptStateReasonsEmitBriefWhispers() {
+    func testSilentStateReasonEmitsWhisperAndEmptyTranscriptStaysSilent() {
         let store = makeIsolatedStore()
+        store.applyDuplexState(.idle, reason: "empty_transcript")
+        XCTAssertNil(store.ephemeralNotice)
+
         store.applyDuplexState(.idle, reason: "silent")
         XCTAssertEqual(store.ephemeralNotice?.text, "已保持静默")
 
         store.applyDuplexState(.idle, reason: "empty_transcript")
-        XCTAssertEqual(store.ephemeralNotice?.text, "未听清")
+        XCTAssertEqual(store.ephemeralNotice?.text, "已保持静默")
     }
 }

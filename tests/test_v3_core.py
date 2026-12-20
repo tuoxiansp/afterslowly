@@ -31,6 +31,9 @@ import pytest
 
 import afterslowly
 from afterslowly.core import (
+    ASRBackend,
+    ASRCapabilities,
+    ASRResult,
     AgentCapabilities,
     AgentChunk,
     AppConfig,
@@ -271,6 +274,60 @@ def test_interfaces_upgrades_and_deprecated_removals() -> None:
 
     chunk = TTSChunk(samples=np.zeros(240, dtype=np.float32), sample_rate=24000)
     assert chunk.duration_ms == pytest.approx(10.0)
+
+
+def test_asr_capabilities_internal_empty_fallback_contract() -> None:
+    default_caps = ASRCapabilities()
+    assert default_caps.supports_streaming is True
+    assert default_caps.supports_language_hint is True
+    assert default_caps.internal_empty_fallback is False
+    assert default_caps.to_dict() == {
+        "supports_streaming": True,
+        "supports_language_hint": True,
+        "internal_empty_fallback": False,
+    }
+
+    custom_caps = ASRCapabilities(
+        supports_streaming=False,
+        supports_language_hint=False,
+        internal_empty_fallback=True,
+    )
+    assert custom_caps.to_dict() == {
+        "supports_streaming": False,
+        "supports_language_hint": False,
+        "internal_empty_fallback": True,
+    }
+
+    class _StubASR(ASRBackend):
+        supports_streaming = False
+
+        def load(self) -> None:
+            self._loaded = True
+
+        def transcribe(
+            self, pcm_16k: np.ndarray, *, sample_rate: int = 16000, language: str | None = None
+        ) -> ASRResult:
+            return ASRResult(text="", is_final=True)
+
+        def transcribe_chunk(
+            self,
+            pcm_16k: np.ndarray,
+            *,
+            sample_rate: int = 16000,
+            is_final: bool = False,
+            language: str | None = None,
+        ) -> ASRResult:
+            return ASRResult(text="", is_final=is_final)
+
+        def reset(self) -> None:
+            return None
+
+    stub = _StubASR()
+    assert stub.capabilities == ASRCapabilities(
+        supports_streaming=False,
+        supports_language_hint=True,
+        internal_empty_fallback=False,
+    )
 
 
 @pytest.mark.asyncio

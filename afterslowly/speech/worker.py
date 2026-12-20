@@ -654,7 +654,7 @@ def create_worker_app(
 
     app = FastAPI(
         title="After Slowly Speech Inference Worker",
-        version="0.1.0",
+        version="0.2.0",
         lifespan=lifespan,
     )
     app.state.worker_state = state
@@ -766,9 +766,15 @@ def create_worker_app(
         tts = state.tts
         sample_rate = int(tts.sample_rate)
         model_id = str(tts.model_id or "tts")
+        t_req = time.perf_counter()
 
         async def _audio_frame_generator() -> AsyncIterator[bytes]:
             cancel_event = asyncio.Event()
+            logged_ttfa = False
+            raw_speed = req.speed
+            if raw_speed is None and hasattr(tts, "default_speed"):
+                raw_speed = tts.default_speed  # type: ignore[attr-defined]
+            logged_speed = float(raw_speed) if raw_speed is not None else 1.0
 
             async def _watch_disconnect() -> None:
                 try:
@@ -803,6 +809,14 @@ def create_worker_app(
                     is_last = bool(chunk.is_final)
                     if chunk.samples.size == 0 and not is_last:
                         continue
+                    if not logged_ttfa and chunk.samples.size > 0:
+                        logged_ttfa = True
+                        logger.info(
+                            "worker_tts_ttfa ttfa_ms=%.1f chars=%d speed=%.2f",
+                            (time.perf_counter() - t_req) * 1000.0,
+                            len(req.text),
+                            logged_speed,
+                        )
                     yield pack_tts_stream_frame(chunk.samples, is_last=is_last)
             except asyncio.CancelledError:
                 cancel_event.set()
@@ -869,7 +883,13 @@ def run_worker(
     uvicorn_level = (
         log_level or os.environ.get("DUPLEX_LOG_LEVEL", "info")
     ).strip().lower()
-    uvicorn.run(app, host=host, port=int(port), log_level=uvicorn_level)
+    uvicorn.run(
+        app,
+        host=host,
+        port=int(port),
+        log_level=uvicorn_level,
+        timeout_keep_alive=65,
+    )
 
 
 __all__ = [

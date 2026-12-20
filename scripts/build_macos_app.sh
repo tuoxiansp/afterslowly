@@ -48,19 +48,31 @@ fi
 # Sign the bundle using:
 #   1. Explicit AFTERSLOWLY_CODESIGN_IDENTITY / DUPLEX_CODESIGN_IDENTITY if provided
 #   2. Auto-detected persistent local certificate ("DuplexVoice Local Dev") if installed & trusted
-#   3. Graceful fallback to ad-hoc signing ("-") for zero-setup open-source builds
+#   3. Auto-detected "Apple Development:" certificate in Keychain (local non-release builds)
+#   4. Graceful fallback to ad-hoc signing ("-") for zero-setup open-source builds
 DEFAULT_LOCAL_CERT_NAME="${DUPLEX_LOCAL_CERT_NAME:-DuplexVoice Local Dev}"
 SIGN_IDENTITY="${AFTERSLOWLY_CODESIGN_IDENTITY:-${DUPLEX_CODESIGN_IDENTITY:-}}"
 SIGN_DESC=""
 
 if [[ -z "$SIGN_IDENTITY" ]] && command -v security >/dev/null 2>&1; then
+  IDENTITIES_OUT="$(security find-identity -v -p codesigning 2>/dev/null || true)"
   DETECTED_HASH="$(
-    security find-identity -v -p codesigning 2>/dev/null \
+    printf '%s\n' "$IDENTITIES_OUT" \
       | awk -v name="\"$DEFAULT_LOCAL_CERT_NAME\"" 'index($0, name) > 0 { print $2; exit }'
   )"
   if [[ -n "$DETECTED_HASH" ]]; then
     SIGN_IDENTITY="$DETECTED_HASH"
     SIGN_DESC="$DEFAULT_LOCAL_CERT_NAME ($DETECTED_HASH)"
+  elif [[ "${AFTERSLOWLY_RELEASE_BUNDLE:-0}" != "1" ]]; then
+    DEV_LINE="$(
+      printf '%s\n' "$IDENTITIES_OUT" \
+        | awk 'index($0, "\"Apple Development:") > 0 { print; exit }'
+    )"
+    if [[ -n "$DEV_LINE" ]]; then
+      SIGN_IDENTITY="$(printf '%s\n' "$DEV_LINE" | awk '{ print $2 }')"
+      DEV_NAME="$(printf '%s\n' "$DEV_LINE" | sed -nE 's/.*"([^"]+)".*/\1/p')"
+      SIGN_DESC="${DEV_NAME:-Apple Development} ($SIGN_IDENTITY)"
+    fi
   fi
 fi
 

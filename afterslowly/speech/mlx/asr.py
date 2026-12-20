@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 
 from afterslowly.core.audio_utils import compute_rms
-from afterslowly.core.interfaces import ASRBackend, ASRResult
+from afterslowly.core.interfaces import ASRBackend, ASRCapabilities, ASRResult
 from afterslowly.speech.audio_io import resample_pcm
 
 logger = logging.getLogger(__name__)
@@ -194,6 +194,14 @@ class Qwen3ASRBackend(ASRBackend):
         self._stream_language: str | None = None
         self._last_text: str = ""
         self._last_language: str | None = None
+
+    @property
+    def capabilities(self) -> ASRCapabilities:
+        return ASRCapabilities(
+            supports_streaming=self.supports_streaming,
+            supports_language_hint=True,
+            internal_empty_fallback=True,
+        )
 
     @property
     def resolved_model_path(self) -> str | None:

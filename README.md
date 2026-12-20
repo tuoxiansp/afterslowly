@@ -25,6 +25,17 @@ Everything yours — config, keys, connectors, history — lives in `~/my-afters
 
 Currently ships for **macOS 14+ (Apple Silicon)** (~2 GB one-time local MLX speech model download). Prefer manual setup? See [INSTALL.md](INSTALL.md) and [GitHub Releases](https://github.com/tuoxiansp/afterslowly/releases/latest).
 
+## Models & Author's Setup
+
+After Slowly does not hard-bind any speech or LLM model — all five slots (`asr`, `turn_detector`, `tts`, `agent`, `worker`) are pluggable. **Which models actually run is entirely up to your agent based on your execution environment.**
+
+For reference, here is the author's current daily setup (speech offloaded from the laptop to a LAN Mac mini):
+
+- **ASR**: [`mlx-community/Qwen3-ASR-0.6B-8bit`](https://huggingface.co/mlx-community/Qwen3-ASR-0.6B-8bit) (Apache 2.0)
+- **Turn / Barge-in**: [`FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny`](https://huggingface.co/FunAudioLLM/Qwen-Audio-3.1-Jev-Tiny) (CC BY-NC-SA 4.0, non-commercial weights)
+- **TTS**: [`mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit`](https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit) (Apache 2.0)
+- **Agent**: **Antigravity + Helium (Low)**
+
 ## Docs
 
 - [INSTALL.md](INSTALL.md) — Setup playbook, manual commands, and troubleshooting

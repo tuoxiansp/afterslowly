@@ -11,6 +11,7 @@ import ast
 import asyncio
 from collections.abc import AsyncIterator
 import json
+import logging
 import os
 from pathlib import Path
 import socket
@@ -49,6 +50,8 @@ from afterslowly.runtime.probe import AgentCapabilityProbe, discover_environment
 from afterslowly.runtime.server import (
     AUDIO_FRAME_HEADER_FMT,
     AUDIO_FRAME_HEADER_SIZE,
+    LOG_FORMAT,
+    configure_logging,
     create_app,
     pack_tts_audio_frame,
 )
@@ -1679,5 +1682,53 @@ def test_cli_start_daemon_error_cleans_zombie_and_status_error_and_timeouts(tmp_
     mlx_cfg.backends.turn_detector = "remote-http"
     mlx_cfg.backends.tts = "remote-http"
     assert _uses_local_mlx(mlx_cfg) is False
+
+
+def test_server_configure_logging_configures_connectors_logger() -> None:
+    root = logging.getLogger()
+    pkg = logging.getLogger("afterslowly")
+    conn = logging.getLogger("connectors")
+
+    saved_root_handlers = list(root.handlers)
+    saved_pkg_handlers, saved_pkg_level = list(pkg.handlers), pkg.level
+    saved_conn_handlers, saved_conn_level = list(conn.handlers), conn.level
+
+    try:
+        # Remove any root StreamHandler to test standalone daemon logging setup
+        root.handlers = [h for h in root.handlers if not isinstance(h, logging.StreamHandler)]
+        pkg.handlers.clear()
+        conn.handlers.clear()
+
+        configure_logging("INFO")
+
+        assert pkg.level == logging.INFO
+        assert conn.level == logging.INFO
+        pkg_stream = [h for h in pkg.handlers if isinstance(h, logging.StreamHandler)]
+        conn_stream = [h for h in conn.handlers if isinstance(h, logging.StreamHandler)]
+        assert len(pkg_stream) == 1
+        assert len(conn_stream) == 1
+        assert pkg_stream[0] is conn_stream[0]
+        assert conn_stream[0].level == logging.INFO
+        assert conn_stream[0].formatter is not None
+        assert conn_stream[0].formatter._fmt == LOG_FORMAT
+
+        # Idempotent re-configuration updates level without duplicating handlers
+        configure_logging("DEBUG")
+        assert pkg.level == logging.DEBUG
+        assert conn.level == logging.DEBUG
+        assert conn_stream[0].level == logging.DEBUG
+        assert len([h for h in conn.handlers if isinstance(h, logging.StreamHandler)]) == 1
+
+        # User-space child connector logger inherits effective level & emits cleanly
+        child = logging.getLogger("connectors.demo_user_agent")
+        assert child.getEffectiveLevel() == logging.DEBUG
+        assert child.isEnabledFor(logging.INFO)
+    finally:
+        root.handlers = saved_root_handlers
+        pkg.handlers = saved_pkg_handlers
+        pkg.setLevel(saved_pkg_level)
+        conn.handlers = saved_conn_handlers
+        conn.setLevel(saved_conn_level)
+
 
 

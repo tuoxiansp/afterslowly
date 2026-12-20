@@ -5,7 +5,9 @@ from __future__ import annotations
 import ast
 import asyncio
 from collections.abc import AsyncIterator
+import gc
 import json
+import logging
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import pytest
 from afterslowly.core.config import AppConfig, DuplexThresholds, WorkerAgentConfig
 from afterslowly.core.interfaces import (
     ASRBackend,
+    ASRCapabilities,
     ASRResult,
     AgentCapabilities,
     AgentChunk,
@@ -45,7 +48,9 @@ from afterslowly.runtime import (
 from afterslowly.runtime.connectors.openai_compat import (
     OpenAICompatibleAgent,
     OpenAICompatibleAuthError,
+    OpenAICompatibleConfig,
     OpenAICompatibleError,
+    _anext_or_cancel,
 )
 from afterslowly.runtime.plugins import openai_compatible_agent_descriptor
 
@@ -1504,3 +1509,1088 @@ async def test_duplex_engine_throttles_audio_loop_errors_with_remote_url(tmp_pat
     assert "503" in audio_errs[-1]["message"]
 
     await engine.stop()
+
+
+# ---------------------------------------------------------------------------
+# 7. Phase P0 runtime regressions: streaming ASR epoch/cursor, capabilities,
+#    anti-false-barge-in, short_speech_timeout, unsent bounds, turn_metrics,
+#    and OpenAI-compat extra_body + zero pending-task leak on cancel
+# ---------------------------------------------------------------------------
+
+
+class _RecordingASRBackend(ASRBackend):
+    """Programmable ASR double that tracks exact chunk boundaries, resets, and capabilities."""
+
+    def __init__(
+        self,
+        *,
+        supports_streaming: bool = True,
+        internal_empty_fallback: bool = False,
+        partial_text: str = "part",
+        final_text: str = "final ok",
+        fallback_text: str = "fallback ok",
+        attr_supports_streaming: bool | None = None,
+    ) -> None:
+        self.model_id = "recording-asr"
+        self._loaded = True
+        self._caps = ASRCapabilities(
+            supports_streaming=supports_streaming,
+            supports_language_hint=True,
+            internal_empty_fallback=internal_empty_fallback,
+        )
+        # Allow testing single-source-of-truth (capabilities beats raw attribute)
+        self.supports_streaming = (
+            supports_streaming if attr_supports_streaming is None else attr_supports_streaming
+        )
+        self.partial_text = partial_text
+        self.final_text = final_text
+        self.fallback_text = fallback_text
+
+        self.reset_calls: int = 0
+        self.transcribe_calls: list[np.ndarray] = []
+        self.chunk_calls: list[tuple[np.ndarray, bool]] = []
+        self._stream_chunks: list[np.ndarray] = []
+        self.final_reconstructed: list[np.ndarray] = []
+
+        self.fail_next_partial: bool = False
+        self.partial_started: asyncio.Event | None = None
+        self.partial_release: asyncio.Event | None = None
+
+    @property
+    def capabilities(self) -> ASRCapabilities:
+        return self._caps
+
+    def load(self) -> None:
+        self._loaded = True
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self._stream_chunks.clear()
+
+    async def areset(self) -> None:
+        self.reset()
+
+    def transcribe(
+        self,
+        pcm_16k: np.ndarray,
+        *,
+        sample_rate: int = 16000,
+        language: str | None = None,
+    ) -> ASRResult:
+        arr = np.array(pcm_16k, dtype=np.float32, copy=True)
+        self.transcribe_calls.append(arr)
+        return ASRResult(text=self.fallback_text, is_final=True, latency_ms=2.0)
+
+    async def atranscribe(
+        self,
+        pcm_16k: np.ndarray,
+        *,
+        sample_rate: int = 16000,
+        language: str | None = None,
+    ) -> ASRResult:
+        return self.transcribe(pcm_16k, sample_rate=sample_rate, language=language)
+
+    def transcribe_chunk(
+        self,
+        pcm_16k: np.ndarray,
+        *,
+        sample_rate: int = 16000,
+        is_final: bool = False,
+        language: str | None = None,
+    ) -> ASRResult:
+        arr = np.array(pcm_16k, dtype=np.float32, copy=True)
+        self.chunk_calls.append((arr, is_final))
+        if arr.size > 0:
+            self._stream_chunks.append(arr)
+        if is_final:
+            joined = (
+                np.concatenate(self._stream_chunks)
+                if self._stream_chunks
+                else np.empty(0, dtype=np.float32)
+            )
+            self.final_reconstructed.append(joined)
+            return ASRResult(text=self.final_text, is_final=True, latency_ms=3.0)
+        return ASRResult(text=self.partial_text, is_final=False, latency_ms=1.0)
+
+    async def atranscribe_chunk(
+        self,
+        pcm_16k: np.ndarray,
+        *,
+        sample_rate: int = 16000,
+        is_final: bool = False,
+        language: str | None = None,
+    ) -> ASRResult:
+        if not is_final:
+            if self.partial_started is not None:
+                self.partial_started.set()
+            if self.partial_release is not None:
+                await self.partial_release.wait()
+            if self.fail_next_partial:
+                self.fail_next_partial = False
+                raise RuntimeError("transient partial failure")
+        return self.transcribe_chunk(
+            pcm_16k, sample_rate=sample_rate, is_final=is_final, language=language
+        )
+
+
+def _tagged_frame(tag: float, n: int = 2560) -> np.ndarray:
+    """Create a 160ms PCM frame with distinct sample values for exact audio continuity checks."""
+    return np.full(n, tag, dtype=np.float32)
+
+
+@pytest.mark.asyncio
+async def test_streaming_asr_epoch_and_inlock_cursor_all_race_paths(tmp_path: Path) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    asr = _RecordingASRBackend(supports_streaming=True, partial_text="hel", final_text="hello")
+    jev = ScriptedJevBackend(
+        [
+            # Turn 1: IDLE -> LISTENING (frame 1), partial on frame 2, finalize on frame 3
+            JevDecision(0.0, 0.0, 0.90),
+            JevDecision(0.0, 0.0, 0.90),
+            JevDecision(0.95, 0.0, 0.05),
+        ]
+    )
+    cfg = AppConfig(
+        config_file=tmp_path / "config.json",
+        pre_speech_buffer_ms=160,
+        reconnect_greeting=False,
+        thresholds=DuplexThresholds(
+            min_speech_ms=160,
+            turn_complete_confirm_steps=1,
+            asr_partial_interval_ms=160,
+            barge_in_grace_ms=0,
+        ),
+    )
+    engine = DuplexEngine(
+        asr=asr,
+        jev=jev,
+        tts=FakeTTSBackend(chunks_per_clause=1, chunk_samples=480),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent(replies=[["Reply one."], ["Reply two."]])),
+        config=cfg,
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+    assert not hasattr(engine, "_asr_pending_chunks")
+    assert (engine._asr_stream_epoch, engine._asr_fed_samples) == (-1, 0)
+
+    # --- Path 1: Normal partial + final (exact zero-drop / zero-dup audio continuity) ---
+    f1 = _tagged_frame(0.05)
+    f2 = _tagged_frame(0.06)
+    f3 = _tagged_frame(0.01)
+    await engine.ingest_pcm_float32(f1)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.LISTENING
+    await engine.ingest_pcm_float32(f2)
+    await engine.drain_audio_queue()
+    # Wait for partial ASR on [f1, f2] to finish
+    await _wait_until(lambda: len(asr.chunk_calls) == 1)
+    assert asr.chunk_calls[0][1] is False
+    assert np.array_equal(asr.chunk_calls[0][0], np.concatenate([f1, f2]))
+    assert engine._asr_fed_samples == 5120
+
+    # Finalize on f3: terminal check runs BEFORE _schedule_partial_asr so NO extra partial fires!
+    await engine.ingest_pcm_float32(f3)
+    await engine.drain_audio_queue()
+    await _wait_until(lambda: any(e["type"] == "tts_done" for e in events))
+    await _wait_until(lambda: engine.state == DuplexState.IDLE)
+
+    assert len(asr.chunk_calls) == 2
+    assert asr.chunk_calls[1][1] is True
+    assert np.array_equal(asr.chunk_calls[1][0], f3)
+    assert np.array_equal(asr.final_reconstructed[-1], np.concatenate([f1, f2, f3]))
+    # After finalization, cursor was reset to (-1, 0)
+    assert (engine._asr_stream_epoch, engine._asr_fed_samples) == (-1, 0)
+
+    # --- Path 2: Partial fails mid-call -> resets cursor (-1, 0) -> final replays full_audio[0:] ---
+    asr.chunk_calls.clear()
+    asr.final_reconstructed.clear()
+    asr.fail_next_partial = True
+    jev._decisions.extend(
+        [
+            JevDecision(0.0, 0.0, 0.90),  # IDLE -> LISTENING (f4)
+            JevDecision(0.0, 0.0, 0.90),  # partial fails (f5)
+            JevDecision(0.95, 0.0, 0.05),  # finalize (f6)
+        ]
+    )
+    f4, f5, f6 = _tagged_frame(0.07), _tagged_frame(0.08), _tagged_frame(0.02)
+    await engine.ingest_pcm_float32(f4)
+    await engine.drain_audio_queue()
+    await engine.ingest_pcm_float32(f5)
+    await engine.drain_audio_queue()
+    await _wait_until(lambda: any(e["type"] == "error" and e["code"] == "ASR_PARTIAL_ERROR" for e in events))
+    assert (engine._asr_stream_epoch, engine._asr_fed_samples) == (-1, 0)
+
+    resets_before_final = asr.reset_calls
+    await engine.ingest_pcm_float32(f6)
+    await engine.drain_audio_queue()
+    await _wait_until(lambda: len(asr.final_reconstructed) == 1)
+    await _wait_until(lambda: engine.state == DuplexState.IDLE)
+
+    assert asr.reset_calls >= resets_before_final + 2  # pre-final reset + finally reset
+    assert len(asr.chunk_calls) == 1 and asr.chunk_calls[0][1] is True
+    assert np.array_equal(asr.chunk_calls[0][0], np.concatenate([f4, f5, f6]))
+    assert np.array_equal(asr.final_reconstructed[0], np.concatenate([f4, f5, f6]))
+
+    # --- Path 3: Stale partial from old epoch acquires _asr_lock AFTER epoch bump -> no-op ---
+    asr.chunk_calls.clear()
+    resets_before_stale = asr.reset_calls
+    stale_epoch = engine._listening_epoch
+    engine._reset_listening_buffers()  # bumps _listening_epoch
+    await engine._run_partial_asr(stale_epoch, (f1,))
+    assert asr.chunk_calls == []
+    assert asr.reset_calls == resets_before_stale
+
+    # --- Path 4: Cancelled old final MUST NOT clobber newer epoch E+1's live streaming cursor ---
+    new_epoch = engine._listening_epoch
+    old_epoch = new_epoch - 1
+    engine._state = DuplexState.LISTENING
+    engine._asr_stream_epoch = new_epoch
+    engine._asr_fed_samples = 2560
+    resets_before_cancelled = asr.reset_calls
+    stale_cancel = asyncio.Event()
+    stale_cancel.set()
+    await engine._run_asr_then_response(
+        turn_id=engine._turn_id,
+        listening_epoch=old_epoch,
+        full_audio=f1,
+        cancel_event=stale_cancel,
+        turn_trigger_ts=0.0,
+    )
+    assert asr.reset_calls == resets_before_cancelled
+    assert (engine._asr_stream_epoch, engine._asr_fed_samples) == (new_epoch, 2560)
+
+    # --- Path 5: Cancelled old final whose OWN epoch owns stream DOES reset & clear (-1, 0) ---
+    await engine._run_asr_then_response(
+        turn_id=engine._turn_id,
+        listening_epoch=new_epoch,
+        full_audio=f1,
+        cancel_event=stale_cancel,
+        turn_trigger_ts=0.0,
+    )
+    assert asr.reset_calls == resets_before_cancelled + 1
+    assert (engine._asr_stream_epoch, engine._asr_fed_samples) == (-1, 0)
+
+    # --- Path 6: reset() clears cursor to (-1, 0) under _asr_lock ---
+    engine._asr_stream_epoch = 99
+    engine._asr_fed_samples = 1234
+    await engine.reset(reset_history=False)
+    assert (engine._asr_stream_epoch, engine._asr_fed_samples) == (-1, 0)
+
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_non_streaming_asr_skips_partial_single_transcribe_zero_retry_and_uses_capabilities(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    # Deliberately set raw attr supports_streaming=True while capabilities.supports_streaming=False
+    # to prove DuplexEngine uses self.asr.capabilities as the single source of truth!
+    asr = _RecordingASRBackend(
+        supports_streaming=False,
+        internal_empty_fallback=False,
+        fallback_text="",
+        attr_supports_streaming=True,
+    )
+    jev = ScriptedJevBackend(
+        [
+            JevDecision(0.0, 0.0, 0.90),  # IDLE -> LISTENING
+            JevDecision(0.0, 0.0, 0.90),  # would trigger partial if streaming
+            JevDecision(0.95, 0.0, 0.05),  # finalize -> empty transcript
+        ]
+    )
+    cfg = AppConfig(
+        config_file=tmp_path / "config.json",
+        pre_speech_buffer_ms=160,
+        reconnect_greeting=False,
+        thresholds=DuplexThresholds(
+            min_speech_ms=160,
+            turn_complete_confirm_steps=1,
+            asr_partial_interval_ms=160,
+        ),
+    )
+    engine = DuplexEngine(
+        asr=asr,
+        jev=jev,
+        tts=FakeTTSBackend(),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent()),
+        config=cfg,
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+    resets_after_start = asr.reset_calls
+
+    with caplog.at_level(logging.INFO, logger="afterslowly.runtime.duplex_engine"):
+        for val in (0.05, 0.06, 0.0):
+            await engine.ingest_pcm_float32(_tagged_frame(val))
+        await engine.drain_audio_queue()
+        await _wait_until(
+            lambda: any(
+                e["type"] == "state" and e["state"] == "idle" and e["reason"] == "empty_transcript"
+                for e in events
+            )
+        )
+
+    # Zero partial chunks, zero areset during turn, single atranscribe(full_audio), zero fallback retry
+    assert asr.chunk_calls == []
+    assert asr.reset_calls == resets_after_start
+    assert len(asr.transcribe_calls) == 1
+    assert asr.transcribe_calls[0].size == 2560 * 3
+    assert any(
+        "turn_metrics" in rec.message
+        and "outcome=empty_transcript" in rec.message
+        and "asr_fallback=False" in rec.message
+        for rec in caplog.records
+    )
+
+    # Also verify _seed_listening_from_frames (L1046) skips partial ASR when not supports_streaming
+    await engine._seed_listening_from_frames([_tagged_frame(0.05)], reason="barge_in_listening")
+    await asyncio.sleep(0.02)
+    assert asr.chunk_calls == []
+    assert engine._asr_partial_task is None
+
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("internal_empty_fallback", [False, True])
+async def test_streaming_asr_internal_empty_fallback_both_paths(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    internal_empty_fallback: bool,
+) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    asr = _RecordingASRBackend(
+        supports_streaming=True,
+        internal_empty_fallback=internal_empty_fallback,
+        final_text="",
+        fallback_text="rescued transcript",
+    )
+    jev = ScriptedJevBackend(
+        [
+            JevDecision(0.0, 0.0, 0.90),
+            JevDecision(0.95, 0.0, 0.05),
+        ]
+    )
+    engine = DuplexEngine(
+        asr=asr,
+        jev=jev,
+        tts=FakeTTSBackend(chunks_per_clause=1, chunk_samples=480),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent(replies=[["Got it."]])),
+        config=_make_config(tmp_path),
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+
+    with caplog.at_level(logging.INFO, logger="afterslowly.runtime.duplex_engine"):
+        await engine.ingest_pcm_float32(_tagged_frame(0.05))
+        await engine.ingest_pcm_float32(_tagged_frame(0.0))
+        await engine.drain_audio_queue()
+
+        if internal_empty_fallback:
+            await _wait_until(
+                lambda: any(
+                    e["type"] == "state" and e["state"] == "idle" and e["reason"] == "empty_transcript"
+                    for e in events
+                )
+            )
+            assert len(asr.transcribe_calls) == 0
+            assert any(
+                "turn_metrics" in rec.message
+                and "outcome=empty_transcript" in rec.message
+                and "asr_fallback=False" in rec.message
+                for rec in caplog.records
+            )
+        else:
+            await _wait_until(lambda: any(e["type"] == "tts_done" for e in events))
+            await _wait_until(lambda: engine.state == DuplexState.IDLE)
+            assert len(asr.transcribe_calls) == 1
+            assert any(
+                e["type"] == "transcript" and e["role"] == "user" and e["text"] == "rescued transcript"
+                for e in events
+            )
+            assert any(
+                "turn_metrics" in rec.message
+                and "outcome=completed" in rec.message
+                and "asr_fallback=True" in rec.message
+                for rec in caplog.records
+            )
+
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_listening_short_speech_timeout_and_no_rms_noise_keepalive_and_soft_opening_preserved(
+    tmp_path: Path,
+) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    asr = _RecordingASRBackend(supports_streaming=False)
+    # 1 soft opening frame (speech_prob=0.50, rms=0.004 >= 0.4*0.008) -> LISTENING (160ms < 320ms min_speech_ms)
+    # Followed by 4 high-RMS non-speech noise frames (rms=0.03 >= 0.008, speech_prob=0.10 < 0.45) -> 640ms >= 480ms
+    jev = ScriptedJevBackend(
+        [
+            JevDecision(0.0, 0.0, 0.50),
+            JevDecision(0.0, 0.0, 0.10),
+            JevDecision(0.0, 0.0, 0.10),
+            JevDecision(0.0, 0.0, 0.10),
+        ]
+    )
+    cfg = AppConfig(
+        config_file=tmp_path / "config.json",
+        pre_speech_buffer_ms=160,
+        reconnect_greeting=False,
+        thresholds=DuplexThresholds(
+            min_speech_ms=320,
+            silence_fallback_ms=480,
+            speech_start_threshold=0.45,
+            rms_energy_floor=0.008,
+        ),
+    )
+    engine = DuplexEngine(
+        asr=asr,
+        jev=jev,
+        tts=FakeTTSBackend(),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent()),
+        config=cfg,
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+    jev_resets_before = jev.reset_count
+
+    # Soft opening (rms=0.004 < 0.008 floor, >= 0.4*0.008=0.0032) MUST still enter LISTENING
+    await engine.ingest_pcm_float32(_tagged_frame(0.004))
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.LISTENING
+    epoch_while_listening = engine._listening_epoch
+
+    # Loud non-speech noise (rms=0.03, speech_prob=0.10) must NOT keep speech alive
+    for _ in range(3):
+        await engine.ingest_pcm_float32(_tagged_frame(0.03))
+    await engine.drain_audio_queue()
+
+    assert engine.state == DuplexState.IDLE
+    assert any(
+        e["type"] == "state" and e["state"] == "idle" and e["reason"] == "short_speech_timeout"
+        for e in events
+    )
+    assert jev.reset_count == jev_resets_before + 1
+    assert engine._listening_epoch > epoch_while_listening
+    assert asr.transcribe_calls == []
+    assert asr.chunk_calls == []
+
+    # Also verify max_utterance_seconds cap triggers short_speech_timeout when speech < min_speech_ms
+    events.clear()
+    engine.config.max_utterance_seconds = 0.48  # 3 frames
+    engine.thresholds.silence_fallback_ms = 5000  # larger than max_utterance cap
+    jev._decisions.extend(
+        [
+            JevDecision(0.0, 0.0, 0.80),  # IDLE -> LISTENING (1 frame = 160ms speech)
+            JevDecision(0.0, 0.0, 0.10),  # 2 frames
+            JevDecision(0.0, 0.0, 0.10),  # 3 frames >= max_samples -> short_speech_timeout
+        ]
+    )
+    for _ in range(3):
+        await engine.ingest_pcm_float32(_tagged_frame(0.02))
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.IDLE
+    assert any(
+        e["type"] == "state" and e["state"] == "idle" and e["reason"] == "short_speech_timeout"
+        for e in events
+    )
+    assert asr.transcribe_calls == []
+
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_speaking_historical_5_true_3_false_replay_and_grace_window(tmp_path: Path) -> None:
+    # Real historical SPEAKING cases from backend.log & runtime.log (default thresholds!)
+    true_cases = [
+        ("L437", 0.6935, 1.0000, 0.08583),
+        ("L4756", 0.5808, 0.6531, 0.01446),
+        ("L4843", 0.4926, 0.9982, 0.04693),
+        ("L5045", 0.5079, 0.9996, 0.08647),
+        ("L7210", 0.7415, 0.9979, 0.06581),
+    ]
+    false_cases = [
+        # L4268: non-speech frame (speech_prob=0.0628 < 0.45) with high rms
+        ("L4268_low_speech_prob", 0.4621, 0.0628, 0.04682, False, False),
+        # L5401: near-silence frame (rms=0.00062 < 0.008) with high speech_prob
+        ("L5401_low_rms", 0.4541, 0.9604, 0.00062, False, False),
+        # First-frame grace window pop (barge_in_grace_ms=100 protects 0 -> 160ms even at high scores)
+        ("grace_first_frame_pop", 0.9200, 0.9800, 0.06000, False, True),
+    ]
+
+    async def _run_single_speaking_frame(
+        *,
+        barge_in_prob: float,
+        speech_prob: float,
+        rms: float,
+        is_backchannel: bool = False,
+        in_grace: bool = False,
+    ) -> DuplexState:
+        events: list[dict[str, Any]] = []
+        audio_frames: list[Any] = []
+
+        async def on_event(ev: dict[str, Any]) -> None:
+            events.append(ev)
+
+        async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+            audio_frames.append((turn_id, seq, sample_rate, samples))
+
+        # Default DuplexThresholds: barge_in_grace_ms=100, confirm_steps=1, floor=0.008, speech_start=0.45
+        cfg = AppConfig(
+            config_file=tmp_path / "config.json",
+            reconnect_greeting=False,
+            thresholds=DuplexThresholds(),
+        )
+        decisions: list[JevDecision] = []
+        if not in_grace:
+            # Frame 1 consumes the 100ms grace window (0 -> 160ms) cleanly
+            decisions.append(JevDecision(0.0, 0.0, 0.05))
+        decisions.append(
+            JevDecision(
+                turn_complete_prob=0.0,
+                barge_in_prob=barge_in_prob,
+                speech_prob=speech_prob,
+                is_backchannel=is_backchannel,
+            )
+        )
+        jev = ScriptedJevBackend(decisions)
+        tts = FakeTTSBackend(chunks_per_clause=6, chunk_samples=4800, chunk_delay_s=0.05)
+        agent = VoiceAgentMiddleware(FakeDialogueAgent(replies=[["Long spoken reply sentence one. ", "Sentence two."]]))
+        engine = DuplexEngine(
+            asr=FakeASRBackend(),
+            jev=jev,
+            tts=tts,
+            agent=agent,
+            config=cfg,
+            on_event=on_event,
+            on_audio=on_audio,
+        )
+        await engine.start()
+        await engine.inject_text("speak")
+        await _wait_until(lambda: engine.state == DuplexState.SPEAKING and len(audio_frames) >= 1)
+
+        if not in_grace:
+            await engine.ingest_pcm_float32(np.zeros(2560, dtype=np.float32))
+            await engine.drain_audio_queue()
+            assert engine.state == DuplexState.SPEAKING
+
+        await engine.ingest_pcm_float32(_tagged_frame(rms))
+        await engine.drain_audio_queue()
+        final_state = engine.state
+        await engine.stop()
+        return final_state
+
+    # All 5 historical true SPEAKING barge-ins MUST trigger (zero false rejection!)
+    for label, bi, sp, rms in true_cases:
+        st = await _run_single_speaking_frame(barge_in_prob=bi, speech_prob=sp, rms=rms)
+        assert st == DuplexState.LISTENING, f"True SPEAKING barge-in {label} was falsely rejected!"
+
+    # All 3 false SPEAKING cases MUST be blocked (remain SPEAKING)
+    for label, bi, sp, rms, bc, in_grace in false_cases:
+        st = await _run_single_speaking_frame(
+            barge_in_prob=bi, speech_prob=sp, rms=rms, is_backchannel=bc, in_grace=in_grace
+        )
+        assert st == DuplexState.SPEAKING, f"False SPEAKING case {label} falsely triggered barge-in!"
+
+
+@pytest.mark.asyncio
+async def test_thinking_multiframe_no_high_shortcut_invalid_resets_counter_and_l958_noise_filter(
+    tmp_path: Path,
+) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    # Agent stays in THINKING long enough for us to feed frames deterministically
+    class _HoldThinkingAgent(FakeDialogueAgent):
+        def __init__(self) -> None:
+            super().__init__()
+            self.release = asyncio.Event()
+
+        async def chat_stream(
+            self, user_text: str, cancel_event: CancelEvent | None = None
+        ) -> AsyncIterator[AgentChunk]:
+            while not self.release.is_set():
+                if is_cancelled(cancel_event):
+                    return
+                await asyncio.sleep(0.01)
+            yield AgentChunk(text="Done.", is_final=True)
+
+    # Confirm steps = 1 in config; THINKING MUST still require max(3, 1) = 3 consecutive valid frames
+    cfg = AppConfig(
+        config_file=tmp_path / "config.json",
+        reconnect_greeting=False,
+        thresholds=DuplexThresholds(
+            barge_in_threshold=0.45,
+            barge_in_high_threshold=0.68,
+            barge_in_confirm_steps=1,
+            speech_start_threshold=0.45,
+            rms_energy_floor=0.008,
+        ),
+    )
+    jev = ScriptedJevBackend(
+        [
+            # L958 noise checks: high RMS + low speech_prob -> NOT captured in _barge_candidate_chunks
+            JevDecision(0.0, 0.95, 0.10),
+            # L958 noise checks: low RMS + high speech_prob -> NOT captured in _barge_candidate_chunks
+            JevDecision(0.0, 0.95, 0.95),
+            # Valid frame 1 with bi=0.99 >= high_threshold -> NO single-frame shortcut! count=1
+            JevDecision(0.0, 0.99, 0.95),
+            # Valid frame 2 with bi=0.99 >= high_threshold -> count=2, still THINKING
+            JevDecision(0.0, 0.99, 0.95),
+            # Invalid frame (low speech_prob) -> MUST explicitly clear _consecutive_barge_in_steps = 0!
+            JevDecision(0.0, 0.99, 0.10),
+            # Valid frame 1 after clear -> count=1 (proves streak was broken!)
+            JevDecision(0.0, 0.99, 0.95),
+            # Valid frame 2 -> count=2
+            JevDecision(0.0, 0.99, 0.95),
+            # Invalid frame (low rms) -> MUST explicitly clear _consecutive_barge_in_steps = 0!
+            JevDecision(0.0, 0.99, 0.95),
+            # Backchannel frame -> ignored and clears count
+            JevDecision(0.0, 0.99, 0.95, is_backchannel=True),
+            # 3 consecutive valid frames (bi=0.50 >= 0.45, sp=0.80 >= 0.45, rms=0.03 >= 0.008) -> triggers!
+            JevDecision(0.0, 0.50, 0.80),
+            JevDecision(0.0, 0.50, 0.80),
+            JevDecision(0.0, 0.50, 0.80),
+        ]
+    )
+    agent = _HoldThinkingAgent()
+    engine = DuplexEngine(
+        asr=FakeASRBackend(),
+        jev=jev,
+        tts=FakeTTSBackend(),
+        agent=VoiceAgentMiddleware(agent),
+        config=cfg,
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+    await engine.inject_text("think about this")
+    await _wait_until(lambda: engine.state == DuplexState.THINKING)
+
+    loud = _tagged_frame(0.05)
+    quiet = _tagged_frame(0.002)
+
+    # Frame 1: loud noise, low speech_prob -> filtered by L958 & hard gate
+    await engine.ingest_pcm_float32(loud)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._barge_candidate_chunks == []
+    assert engine._consecutive_barge_in_steps == 0
+
+    # Frame 2: quiet frame, high speech_prob -> filtered by L958 & hard gate
+    await engine.ingest_pcm_float32(quiet)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._barge_candidate_chunks == []
+    assert engine._consecutive_barge_in_steps == 0
+
+    # Frames 3-4: 2 valid high-confidence frames -> still THINKING (no high_threshold shortcut!)
+    await engine.ingest_pcm_float32(loud)
+    await engine.ingest_pcm_float32(loud)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._consecutive_barge_in_steps == 2
+    assert len(engine._barge_candidate_chunks) >= 2
+
+    # Frame 5: invalid low speech_prob -> explicitly resets counter to 0
+    await engine.ingest_pcm_float32(loud)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._consecutive_barge_in_steps == 0
+
+    # Frames 6-7: 2 valid frames -> count=2 (proves frame 5 broke streak)
+    await engine.ingest_pcm_float32(loud)
+    await engine.ingest_pcm_float32(loud)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._consecutive_barge_in_steps == 2
+
+    # Frame 8: invalid low rms -> explicitly resets counter to 0
+    await engine.ingest_pcm_float32(quiet)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._consecutive_barge_in_steps == 0
+
+    # Frame 9: backchannel -> ignored
+    await engine.ingest_pcm_float32(loud)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._consecutive_barge_in_steps == 0
+    assert engine._barge_candidate_chunks == []
+
+    # Frames 10-12: 3 consecutive valid frames -> triggers barge-in!
+    await engine.ingest_pcm_float32(loud)
+    await engine.ingest_pcm_float32(loud)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.THINKING
+    assert engine._consecutive_barge_in_steps == 2
+
+    await engine.ingest_pcm_float32(loud)
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.LISTENING
+    assert any(e["type"] == "state" and e["state"] == "interrupted" and e["reason"] == "jev_barge_in" for e in events)
+
+    agent.release.set()
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_pending_unsent_texts_bounded_cap_and_ttl(tmp_path: Path) -> None:
+    async def on_event(ev: dict[str, Any]) -> None:
+        pass
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    engine = DuplexEngine(
+        asr=FakeASRBackend(),
+        jev=ScriptedJevBackend(),
+        tts=FakeTTSBackend(),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent()),
+        config=_make_config(tmp_path),
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+
+    # Cap at latest 3 items
+    for i in range(1, 6):
+        engine._enqueue_unsent_text(f"msg-{i}", turn_id=i)
+    assert engine.pending_unsent_texts == ["msg-3", "msg-4", "msg-5"]
+    coalesced, end_seq = engine._coalesce_unsent_batch("fallback")
+    assert coalesced == "msg-3\nmsg-4\nmsg-5"
+    assert end_seq == 5
+
+    # 30s TTL expires old entries while preserving fresh ones
+    engine._pending_unsent_timestamps[0] -= 31.0  # msg-3 expired
+    engine._pending_unsent_timestamps[1] -= 35.0  # msg-4 expired
+    assert engine.pending_unsent_texts == ["msg-5"]
+    coalesced2, _ = engine._coalesce_unsent_batch("fallback")
+    assert coalesced2 == "msg-5"
+
+    # When all expire, coalesce cleanly falls back without any rejection/cooldown
+    engine._pending_unsent_timestamps[0] -= 40.0
+    coalesced3, seq3 = engine._coalesce_unsent_batch("fresh input")
+    assert coalesced3 == "fresh input"
+    assert seq3 == 0
+
+
+@pytest.mark.asyncio
+async def test_duplex_engine_turn_metrics_info_log_all_outcomes(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    raw_agent = FakeDialogueAgent(replies=[["Hello there friend."], ["[SILENT]"], ["Slow reply."]])
+    engine = DuplexEngine(
+        asr=FakeASRBackend(final_text="Hi there"),
+        jev=ScriptedJevBackend([JevDecision(0.0, 0.0, 0.90), JevDecision(0.95, 0.0, 0.05)]),
+        tts=FakeTTSBackend(chunks_per_clause=1, chunk_samples=480),
+        agent=VoiceAgentMiddleware(raw_agent),
+        config=_make_config(tmp_path),
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+
+    with caplog.at_level(logging.INFO, logger="afterslowly.runtime.duplex_engine"):
+        # 1) Completed voice turn
+        await engine.ingest_pcm_float32(_tagged_frame(0.05))
+        await engine.ingest_pcm_float32(_tagged_frame(0.0))
+        await engine.drain_audio_queue()
+        await _wait_until(lambda: any(e["type"] == "tts_done" for e in events))
+        await _wait_until(lambda: engine.state == DuplexState.IDLE)
+
+        # 2) Silent turn
+        await engine.inject_text("okay")
+        await _wait_until(
+            lambda: any(e["type"] == "state" and e["state"] == "idle" and e["reason"] == "silent" for e in events)
+        )
+
+    metric_lines = [r.message for r in caplog.records if "turn_metrics" in r.message]
+    assert len(metric_lines) >= 2
+    completed_line = next(m for m in metric_lines if "outcome=completed" in m)
+    for field in (
+        "utterance_ms=",
+        "asr_lock_wait_ms=",
+        "asr_rpc_ms=",
+        "asr_fallback=False",
+        "llm_ttft_ms=",
+        "clause_wait_ms=",
+        "tts_ttfa_ms=",
+        "e2e_ms=",
+    ):
+        assert field in completed_line, f"Missing {field} in {completed_line}"
+    assert any("outcome=silent" in m for m in metric_lines)
+
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_extra_body_passthrough_protects_core_keys_and_plugin_factory() -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=_sse_body([{"choices": [{"delta": {"content": "ok"}}]}]),
+        )
+
+    # 1) Direct config + kwargs merge, protecting model/messages/stream
+    cfg = OpenAICompatibleConfig(
+        base_url="http://127.0.0.1:8000/v1",
+        model="qwen3-32b",
+        extra_body={"reasoning_effort": "low", "model": "hijack", "stream": False},
+    )
+    agent = OpenAICompatibleAgent(
+        cfg,
+        extra_body={"thinking": {"type": "disabled"}, "messages": ["hijack"]},
+        transport=httpx.MockTransport(handler),
+    )
+    out = "".join([c.text async for c in agent.chat_stream("hi")])
+    assert out == "ok"
+    assert len(captured) == 1
+    body = captured[0]
+    assert body["model"] == "qwen3-32b"
+    assert body["stream"] is True
+    assert isinstance(body["messages"], list) and body["messages"][-1]["content"] == "hi"
+    assert body["reasoning_effort"] == "low"
+    assert body["thinking"] == {"type": "disabled"}
+    await agent.close()
+
+    # 2) Plugin factory (_OPENAI_COMPAT_KWARGS) passes extra_body through cleanly
+    registry = PluginRegistry()
+    registry.register(openai_compatible_agent_descriptor())
+    plugin_agent = registry.create(
+        "agent",
+        "openai-compatible",
+        {
+            "base_url": "http://127.0.0.1:8000/v1",
+            "model": "gpt-4o-mini",
+            "extra_body": {"reasoning_effort": "minimal"},
+        },
+    )
+    assert isinstance(plugin_agent, OpenAICompatibleAgent)
+    assert plugin_agent.config.extra_body == {"reasoning_effort": "minimal"}
+    await plugin_agent.close()
+
+
+@pytest.mark.asyncio
+async def test_openai_compat_anext_or_cancel_has_zero_pending_task_leak() -> None:
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+
+    def _capture_handler(_loop: asyncio.AbstractEventLoop, ctx: dict[str, Any]) -> None:
+        loop_errors.append(ctx)
+
+    loop.set_exception_handler(_capture_handler)
+    try:
+        async def _blocking_iter() -> AsyncIterator[str]:
+            await asyncio.sleep(60.0)
+            yield "never"
+
+        cancel_ev = asyncio.Event()
+        it = _blocking_iter()
+        before = set(asyncio.all_tasks())
+        worker = asyncio.create_task(_anext_or_cancel(it, cancel_ev))
+        await asyncio.sleep(0.02)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        await it.aclose()
+        await asyncio.sleep(0)
+        gc.collect()
+        after = set(asyncio.all_tasks()) - before
+        assert after == set(), f"Leaked pending tasks: {after}"
+        assert not any("destroyed but it is pending" in str(e.get("message", "")) for e in loop_errors)
+    finally:
+        loop.set_exception_handler(prev_handler)
+
+
+@pytest.mark.asyncio
+async def test_streaming_asr_partial_cancelled_mid_call_resets_cursor_and_replays_full_audio(
+    tmp_path: Path,
+) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    asr = _RecordingASRBackend(supports_streaming=True, final_text="replayed ok")
+    asr.partial_started = asyncio.Event()
+    asr.partial_release = asyncio.Event()
+    jev = ScriptedJevBackend(
+        [
+            JevDecision(0.0, 0.0, 0.90),  # IDLE -> LISTENING (f1)
+            JevDecision(0.0, 0.0, 0.90),  # triggers partial (f2)
+            JevDecision(0.95, 0.0, 0.05),  # finalize (f3)
+        ]
+    )
+    cfg = AppConfig(
+        config_file=tmp_path / "config.json",
+        pre_speech_buffer_ms=160,
+        reconnect_greeting=False,
+        thresholds=DuplexThresholds(
+            min_speech_ms=160,
+            turn_complete_confirm_steps=1,
+            asr_partial_interval_ms=160,
+        ),
+    )
+    engine = DuplexEngine(
+        asr=asr,
+        jev=jev,
+        tts=FakeTTSBackend(chunks_per_clause=1, chunk_samples=480),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent(replies=[["All good."]])),
+        config=cfg,
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+
+    f1, f2, f3 = _tagged_frame(0.05), _tagged_frame(0.06), _tagged_frame(0.01)
+    await engine.ingest_pcm_float32(f1)
+    await engine.ingest_pcm_float32(f2)
+    await engine.drain_audio_queue()
+    await asyncio.wait_for(asr.partial_started.wait(), timeout=1.0)
+
+    # Cancel the in-flight partial ASR task while it holds _asr_lock
+    assert engine._asr_partial_task is not None
+    engine._asr_partial_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await engine._asr_partial_task
+    assert (engine._asr_stream_epoch, engine._asr_fed_samples) == (-1, 0)
+
+    # Now finalize: final ASR sees epoch mismatch (-1 != listening_epoch) -> areset + full_audio[0:]!
+    asr.partial_started = None
+    asr.partial_release = None
+    await engine.ingest_pcm_float32(f3)
+    await engine.drain_audio_queue()
+    await _wait_until(lambda: len(asr.final_reconstructed) == 1)
+    await _wait_until(lambda: engine.state == DuplexState.IDLE)
+
+    assert np.array_equal(asr.final_reconstructed[0], np.concatenate([f1, f2, f3]))
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_duplex_engine_turn_cancel_has_zero_pending_task_leak(tmp_path: Path) -> None:
+    loop = asyncio.get_running_loop()
+    loop_errors: list[dict[str, Any]] = []
+    prev_handler = loop.get_exception_handler()
+
+    def _capture_handler(_loop: asyncio.AbstractEventLoop, ctx: dict[str, Any]) -> None:
+        loop_errors.append(ctx)
+
+    loop.set_exception_handler(_capture_handler)
+    try:
+        async def on_event(ev: dict[str, Any]) -> None:
+            pass
+
+        async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+            pass
+
+        class _SlowAgent(FakeDialogueAgent):
+            async def chat_stream(
+                self, user_text: str, cancel_event: CancelEvent | None = None
+            ) -> AsyncIterator[AgentChunk]:
+                yield AgentChunk(text="First clause done. ", is_final=False)
+                await asyncio.sleep(30.0)
+                yield AgentChunk(text="Never.", is_final=True)
+
+        class _StreamingTTS(FakeTTSBackend):
+            async def synthesize_stream(
+                self,
+                text_input: TextStreamInput,
+                cancel_event: CancelEvent | None = None,
+                *,
+                voice: str | None = None,
+                language: str | None = None,
+                speed: float | None = None,
+            ) -> AsyncIterator[TTSChunk]:
+                idx = 0
+                assert hasattr(text_input, "__aiter__")
+                async for clause in text_input:  # type: ignore[union-attr]
+                    idx += 1
+                    if is_cancelled(cancel_event):
+                        return
+                    yield TTSChunk(
+                        samples=np.full(480, 0.1, dtype=np.float32),
+                        sample_rate=self.sample_rate,
+                        is_final=False,
+                        text_segment=str(clause),
+                        clause_index=idx,
+                        is_clause_start=True,
+                        is_clause_end=True,
+                    )
+
+        engine = DuplexEngine(
+            asr=FakeASRBackend(),
+            jev=ScriptedJevBackend(),
+            tts=_StreamingTTS(),
+            agent=VoiceAgentMiddleware(_SlowAgent()),
+            config=_make_config(tmp_path),
+            on_event=on_event,
+            on_audio=on_audio,
+        )
+        await engine.start()
+        await engine.inject_text("tell me slowly")
+        await _wait_until(lambda: engine.state == DuplexState.SPEAKING)
+        await asyncio.sleep(0.03)  # _tts_consumer now blocked inside _next_clause_or_cancel(clause_queue.get())
+        await engine.cancel_speaking()
+        await engine.stop()
+        await asyncio.sleep(0.02)
+        gc.collect()
+        assert not any("destroyed but it is pending" in str(e.get("message", "")) for e in loop_errors)
+    finally:
+        loop.set_exception_handler(prev_handler)

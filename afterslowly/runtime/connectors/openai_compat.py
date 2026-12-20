@@ -42,6 +42,7 @@ DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
 DEFAULT_OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_PROTECTED_BODY_KEYS = frozenset({"model", "messages", "stream"})
 
 ToolExecutor: TypeAlias = Callable[[str, dict[str, Any]], Awaitable[Any] | Any]
 
@@ -171,26 +172,33 @@ async def _anext_or_cancel(
 
     next_task: asyncio.Task[str] = asyncio.create_task(anext(iterator))  # type: ignore[arg-type]
     cancel_task = asyncio.create_task(_wait_cancel_event(cancel_event))
+    closing = False
     try:
         done, _ = await asyncio.wait(
             {next_task, cancel_task},
             return_when=asyncio.FIRST_COMPLETED,
         )
         if cancel_task in done or is_cancelled(cancel_event):
-            if not next_task.done():
-                next_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
-                    await next_task
             return True, None
         try:
             return False, next_task.result()
         except StopAsyncIteration:
             return False, None
+    except GeneratorExit:
+        closing = True
+        raise
     finally:
-        if not cancel_task.done():
-            cancel_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await cancel_task
+        for task in (next_task, cancel_task):
+            if not task.done():
+                task.cancel()
+        if not closing:
+            for task in (next_task, cancel_task):
+                if not task.done():
+                    with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration, Exception):
+                        await task
+                elif not task.cancelled():
+                    with contextlib.suppress(StopAsyncIteration, Exception):
+                        task.exception()
 
 
 @dataclass(slots=True)
@@ -203,6 +211,7 @@ class OpenAICompatibleConfig:
     api_key_env: str = DEFAULT_OPENAI_API_KEY_ENV
     system_prompt: str | None = None
     extra_headers: dict[str, str] = field(default_factory=dict)
+    extra_body: dict[str, Any] | None = None
     temperature: float | None = None
     max_tokens: int | None = None
     timeout_s: float = 60.0
@@ -224,6 +233,7 @@ class OpenAICompatibleAgent(DialogueAgent):
         api_key_env: str | None = None,
         system_prompt: str | None = None,
         extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         timeout_s: float | None = None,
@@ -260,6 +270,14 @@ class OpenAICompatibleAgent(DialogueAgent):
         if extra_headers:
             resolved_headers.update(extra_headers)
 
+        resolved_extra_body: dict[str, Any] | None
+        if base.extra_body is None and extra_body is None:
+            resolved_extra_body = None
+        else:
+            resolved_extra_body = dict(base.extra_body or {})
+            if extra_body:
+                resolved_extra_body.update(extra_body)
+
         explicit_prompt = system_prompt if system_prompt is not None else base.system_prompt
         self._explicit_system_prompt: str | None = explicit_prompt
 
@@ -273,6 +291,7 @@ class OpenAICompatibleAgent(DialogueAgent):
             ),
             system_prompt=explicit_prompt,
             extra_headers=resolved_headers,
+            extra_body=resolved_extra_body,
             temperature=temperature if temperature is not None else base.temperature,
             max_tokens=max_tokens if max_tokens is not None else base.max_tokens,
             timeout_s=timeout_s if timeout_s is not None else base.timeout_s,
@@ -508,6 +527,10 @@ class OpenAICompatibleAgent(DialogueAgent):
             body["max_tokens"] = self.config.max_tokens
         if self._tools and self._tool_executor is not None:
             body["tools"] = self._tools
+        if self.config.extra_body:
+            for key, value in self.config.extra_body.items():
+                if key not in _PROTECTED_BODY_KEYS:
+                    body[key] = value
         return body
 
     async def _stream_completion_round(

@@ -34,6 +34,7 @@ from afterslowly.core.audio_utils import (
 )
 from afterslowly.core.interfaces import (
     ASRBackend,
+    ASRCapabilities,
     ASRResult,
     CancelEvent,
     JevDecision,
@@ -210,7 +211,15 @@ class RemoteHttpASRBackend(_RemoteHTTPBase, ASRBackend):
 
     model_id: str = "remote-http-asr"
     sample_rate: int = 16000
-    supports_streaming: bool = True
+    supports_streaming: bool = False
+
+    @property
+    def capabilities(self) -> ASRCapabilities:
+        return ASRCapabilities(
+            supports_streaming=self.supports_streaming,
+            supports_language_hint=True,
+            internal_empty_fallback=False,
+        )
 
     def __init__(
         self,
@@ -971,34 +980,40 @@ class RemoteHttpTTSBackend(_RemoteHTTPBase, TTSBackend):
             if cancel_event is None:
                 return await clause_queue.get()
             get_task: asyncio.Task[Any] = asyncio.create_task(clause_queue.get())
-            if isinstance(cancel_event, asyncio.Event):
-                cancel_task = asyncio.create_task(cancel_event.wait())
-                done, pending = await asyncio.wait(
-                    {get_task, cancel_task},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                for p in pending:
-                    p.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await p
+            cancel_task: asyncio.Task[bool] | None = None
+            try:
+                if isinstance(cancel_event, asyncio.Event):
+                    cancel_task = asyncio.create_task(cancel_event.wait())
+                    done, _pending = await asyncio.wait(
+                        {get_task, cancel_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_task in done or cancel_event.is_set():
+                        if get_task in done:
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                get_task.result()
+                        return None
+                    return get_task.result()
+                while not get_task.done():
+                    if cancel_event.is_set():
+                        return None
+                    await asyncio.wait({get_task}, timeout=0.02)
                 if cancel_event.is_set():
-                    if get_task in done:
-                        with contextlib.suppress(asyncio.CancelledError, Exception):
-                            get_task.result()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        get_task.result()
                     return None
                 return get_task.result()
-            while not get_task.done():
-                if cancel_event.is_set():
-                    get_task.cancel()
+            finally:
+                pending_tasks = [
+                    task
+                    for task in (get_task, cancel_task)
+                    if task is not None and not task.done()
+                ]
+                for task in pending_tasks:
+                    task.cancel()
+                for task in pending_tasks:
                     with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await get_task
-                    return None
-                await asyncio.wait({get_task}, timeout=0.02)
-            if cancel_event.is_set():
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    get_task.result()
-                return None
-            return get_task.result()
+                        await task
 
         try:
             while not is_cancelled(cancel_event):

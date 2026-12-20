@@ -1013,7 +1013,9 @@ class QwenAudioJevBackend(JevBackend):
             else self._barge_chunks[0]
         )
         barge_scores = self.evaluate_barge_in(candidate)
-        barge_in_prob = barge_scores["barge_in_prob"]
+        # Trailing silence frames (is_speech=False) are only evaluated to settle
+        # is_backchannel and must never emit a non-zero barge_in_prob.
+        barge_in_prob = barge_scores["barge_in_prob"] if is_speech else 0.0
         raw_is_backchannel = barge_scores["is_backchannel"] >= 0.5
 
         p_bc = barge_scores["backchannel_noul"]

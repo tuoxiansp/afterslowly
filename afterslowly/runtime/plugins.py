@@ -19,6 +19,7 @@ _OPENAI_COMPAT_KWARGS: frozenset[str] = frozenset(
         "api_key_env",
         "system_prompt",
         "extra_headers",
+        "extra_body",
         "temperature",
         "max_tokens",
         "timeout_s",
