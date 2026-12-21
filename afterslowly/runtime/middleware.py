@@ -12,6 +12,11 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import shlex
+import shutil
+import sys
 from typing import TYPE_CHECKING, Any
 
 from afterslowly.core.interfaces import (
@@ -50,11 +55,54 @@ def format_interruption_prefix(spoken_text: str | None) -> str:
     )
 
 
+def resolve_cli_invocation() -> str:
+    """Resolve the runnable ``afterslowly`` CLI command for the current interpreter."""
+    seen: set[Path] = set()
+    for candidate in (
+        Path(sys.executable).parent / "afterslowly",
+        Path(sys.executable).resolve().parent / "afterslowly",
+    ):
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return shlex.quote(str(candidate))
+    which_bin = shutil.which("afterslowly")
+    if which_bin:
+        return shlex.quote(which_bin)
+    return f"{shlex.quote(sys.executable)} -m afterslowly.runtime.cli"
+
+
+def build_self_control_prompt(
+    config_file: Path | str,
+    cli_command: str | None = None,
+) -> str:
+    """Build a concise self-configuration and graceful self-restart prompt block."""
+    resolved_cfg = Path(config_file).expanduser().resolve()
+    instance_dir = resolved_cfg.parent
+    quoted_cfg = shlex.quote(str(resolved_cfg))
+    cli = (cli_command or "").strip() or resolve_cli_invocation()
+    return "\n".join(
+        [
+            "Self-Configuration & Graceful Self-Restart:",
+            f"- Runtime config file: `{resolved_cfg}` (instance dir: `{instance_dir}`, CLI: `{cli}`).",
+            "- You CAN and SHOULD directly edit this `config.json` when the user asks to switch models, change speech speed (`tts_speed`), tune interruption/VAD `thresholds`, or change speech `backends`. Never claim you cannot change your own configuration.",
+            f"- Security rule: NEVER write raw API keys or tokens into `config.json`; secrets belong only in `{instance_dir / '.env'}`.",
+            f"- Apply workflow: edit `{resolved_cfg}` -> optionally validate with `{cli} doctor --skip-probe --config-file {quoted_cfg} --json` -> run `{cli} restart --graceful --config-file {quoted_cfg} --announce \"<short return confirmation in the user's language>\" --json`.",
+            f"- Anti-brick rule: whenever changing `coordinator_agent` (`plugin`, `model`, `provider`, or `base_url`), ALWAYS run `{cli} probe --startup-only --config-file {quoted_cfg} --json` BEFORE restarting; if `probe` fails, revert `{resolved_cfg}` to the last working config and report the exact failure instead of restarting into a broken state.",
+            "- Running `restart --graceful` from inside this conversation schedules a safe graceful in-place restart that waits for your final spoken confirmation to finish before restarting (no mid-sentence cutoff, no manual kill/nohup), and automatically speaks your `--announce` phrase once when the desktop app reconnects.",
+            "- After `restart --graceful` returns `ok: true`, briefly tell the user you are restarting and will reconnect automatically in a few seconds, then end your turn immediately.",
+        ]
+    )
+
+
 def build_voice_system_prompt(
     *,
     worker_enabled: bool = False,
     worker_summary: str | None = None,
     system_prompt_append: str | None = None,
+    config_file: Path | str | None = None,
+    cli_command: str | None = None,
 ) -> str:
     """Assemble the single concise composable voice system prompt."""
     lines: list[str] = [
@@ -84,15 +132,23 @@ def build_voice_system_prompt(
         lines.extend(
             [
                 "",
-                "5. Background Worker Delegation (4 Tools):",
-                "   - Keep quick conversation inline. Delegate heavy, slow, or multi-step work asynchronously via `delegate_task` so the voice channel stays responsive.",
-                "   - Before calling any tool, emit one short natural spoken acknowledgement sentence ending with punctuation so TTS begins immediately.",
-                "   - Use `task_status` if asked for progress, `task_message` to send follow-up instructions or answer a worker's input request, and `task_cancel` to stop a task.",
-                "   - After delegating, confirm in one brief sentence and end your turn without polling.",
+                "5. Foreground Coordinator & Background Session Management (4 Tools):",
+                "   - Your foreground goal is to respond promptly, keep the voice channel free, and coordinate background sessions — never stall the user in silence waiting on slow tool loops.",
+                "   - Keep inline only fast replies and brief 1–2 step actions (~a few seconds). Delegate anything slower, multi-step, or iterative asynchronously — even if you have local tools that could run it directly.",
+                "   - Actively reuse background sessions: before creating a new task with `delegate_task`, check whether an existing background task covers the same ongoing work (via memory or `task_status`) and prefer continuing it with `task_message` to preserve context; only spawn a new task for genuinely unrelated work.",
+                "   - Before calling any tool, emit one short natural spoken acknowledgement sentence ending with punctuation so TTS begins immediately. After delegating or messaging a task, confirm in one brief sentence and end your turn immediately without polling.",
+                "   - Use `task_status`, `task_message`, and `task_cancel` to coordinate active or recent background sessions on demand.",
             ]
         )
         if worker_summary and worker_summary.strip():
             lines.append(f"   - Default worker target: {worker_summary.strip()}.")
+
+    if config_file is not None:
+        section_num = 6 if worker_enabled else 5
+        self_ctrl = build_self_control_prompt(config_file, cli_command=cli_command)
+        first_line, *rest_lines = self_ctrl.splitlines()
+        lines.extend(["", f"{section_num}. {first_line}"])
+        lines.extend(f"   {line}" for line in rest_lines)
 
     append_text = (system_prompt_append or "").strip()
     if append_text:
@@ -187,6 +243,8 @@ class VoiceAgentMiddleware(DialogueAgent):
         system_prompt_append: str | None = None,
         worker_enabled: bool = False,
         worker_agent: WorkerAgentConfig | None = None,
+        config_file: Path | str | None = None,
+        cli_command: str | None = None,
         clean_markdown: bool = True,
         enable_silent_guard: bool = True,
         inject_interruption_context: bool = True,
@@ -200,6 +258,8 @@ class VoiceAgentMiddleware(DialogueAgent):
         self._worker_enabled: bool = bool(worker_enabled) or (
             worker_agent is not None and worker_agent.is_active_delegation
         )
+        self._config_file: Path | None = Path(config_file) if config_file is not None else None
+        self._cli_command: str | None = cli_command
         self._clean_markdown = bool(clean_markdown)
         self._enable_silent_guard = bool(enable_silent_guard)
         self._inject_interruption_context = bool(inject_interruption_context)
@@ -249,6 +309,8 @@ class VoiceAgentMiddleware(DialogueAgent):
             worker_enabled=self._worker_enabled,
             worker_summary=worker_summary,
             system_prompt_append=append_clean or None,
+            config_file=self._config_file,
+            cli_command=self._cli_command,
         )
 
     def _sync_native_system_prompt(self) -> None:
@@ -419,7 +481,9 @@ __all__ = [
     "StreamingSpokenTextFilter",
     "VoiceAgentMiddleware",
     "VoiceStreamState",
+    "build_self_control_prompt",
     "build_voice_system_prompt",
     "filter_voice_stream",
     "format_interruption_prefix",
+    "resolve_cli_invocation",
 ]

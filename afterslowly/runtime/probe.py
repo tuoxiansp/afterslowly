@@ -633,8 +633,7 @@ def _prepare_isolated_plugin_config(
     cfg = dict(config or {})
     for key in ("session_file", "sessions_dir", "thread_id"):
         cfg.pop(key, None)
-    if cfg.get("persist_session"):
-        cfg["persist_session"] = False
+    cfg["persist_session"] = False
     return cfg
 
 
@@ -689,11 +688,13 @@ class AgentCapabilityProbe:
         cancel_budget_ms: float = 500.0,
         cancel_hard_budget_ms: float = 2000.0,
         probe_tools: bool = False,
+        startup_only: bool = False,
     ) -> None:
         self.timeout_s = max(1.0, float(timeout_s))
         self.cancel_budget_ms = max(50.0, float(cancel_budget_ms))
         self.cancel_hard_budget_ms = max(self.cancel_budget_ms, float(cancel_hard_budget_ms))
         self.probe_tools = bool(probe_tools)
+        self.startup_only = bool(startup_only)
 
     async def _collect_turn(
         self,
@@ -730,8 +731,10 @@ class AgentCapabilityProbe:
         *,
         plugin_id: str | None = None,
         close_agent: bool = True,
+        startup_only: bool | None = None,
     ) -> ProbeReport:
-        """Execute P1–P8 capability checks against an instantiated ``DialogueAgent``."""
+        """Execute P1–P8 (or P1-only when ``startup_only=True``) checks against a ``DialogueAgent``."""
+        only_startup = self.startup_only if startup_only is None else bool(startup_only)
         overall_t0 = time.perf_counter()
         checks: list[ProbeCheckResult] = []
         verified: dict[str, bool] = {
@@ -763,7 +766,27 @@ class AgentCapabilityProbe:
             metrics["start_ms"] = p1.latency_ms
             if p1.status in ("pass", "warn"):
                 verified["connectivity"] = True
+                if only_startup:
+                    return self._finalize_report(
+                        agent=agent,
+                        plugin_id=plugin_id,
+                        overall_t0=overall_t0,
+                        declared_caps=declared_caps,
+                        verified=verified,
+                        metrics=metrics,
+                        checks=checks,
+                    )
             else:
+                if only_startup:
+                    return self._finalize_report(
+                        agent=agent,
+                        plugin_id=plugin_id,
+                        overall_t0=overall_t0,
+                        declared_caps=declared_caps,
+                        verified=verified,
+                        metrics=metrics,
+                        checks=checks,
+                    )
                 for cid, name, cap_key, tier in (
                     ("P2", "Incremental Streaming & TTFT", "incremental_streaming", "required"),
                     ("P3", "Cooperative Barge-In Cancel", "cooperative_cancel", "required"),
@@ -1164,6 +1187,7 @@ class AgentCapabilityProbe:
         kind: ProbeKind = "auto",
         registry: PluginRegistry | None = None,
         instance_dir: Path | str | None = None,
+        startup_only: bool | None = None,
     ) -> ProbeReport:
         """Instantiate an isolated agent or worker plugin via :class:`PluginRegistry` and probe it."""
         overall_t0 = time.perf_counter()
@@ -1309,7 +1333,12 @@ class AgentCapabilityProbe:
                 kind="agent",
             )
 
-        return await self.probe_agent(agent, plugin_id=canonical_id, close_agent=True)
+        return await self.probe_agent(
+            agent,
+            plugin_id=canonical_id,
+            close_agent=True,
+            startup_only=startup_only,
+        )
 
     # -----------------------------------------------------------------------
     # Individual checks P1..P8
@@ -1992,6 +2021,7 @@ async def probe_agent(
     cancel_budget_ms: float = 500.0,
     cancel_hard_budget_ms: float = 2000.0,
     probe_tools: bool = False,
+    startup_only: bool = False,
     close_agent: bool = True,
 ) -> ProbeReport:
     """Convenience wrapper running :class:`AgentCapabilityProbe` on an agent instance."""
@@ -2000,6 +2030,7 @@ async def probe_agent(
         cancel_budget_ms=cancel_budget_ms,
         cancel_hard_budget_ms=cancel_hard_budget_ms,
         probe_tools=probe_tools,
+        startup_only=startup_only,
     )
     return await runner.probe_agent(agent, plugin_id=plugin_id, close_agent=close_agent)
 
@@ -2027,6 +2058,7 @@ async def probe_plugin(
     cancel_budget_ms: float = 500.0,
     cancel_hard_budget_ms: float = 2000.0,
     probe_tools: bool = False,
+    startup_only: bool = False,
 ) -> ProbeReport:
     """Convenience wrapper instantiating and probing an isolated agent or worker plugin."""
     runner = AgentCapabilityProbe(
@@ -2034,6 +2066,7 @@ async def probe_plugin(
         cancel_budget_ms=cancel_budget_ms,
         cancel_hard_budget_ms=cancel_hard_budget_ms,
         probe_tools=probe_tools,
+        startup_only=startup_only,
     )
     return await runner.probe_plugin(
         plugin_id,

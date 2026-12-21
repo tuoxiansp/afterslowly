@@ -36,6 +36,7 @@ from pydantic_settings import (
 logger = logging.getLogger(__name__)
 
 CONFIG_SCHEMA_VERSION = 2
+RESTART_REQUEST_FILENAME = ".restart-request.json"
 _TTS_SPEED_MIN = 0.6
 _TTS_SPEED_MAX = 2.0
 _CONFIG_SAVE_LOCK = threading.Lock()
@@ -156,6 +157,148 @@ def write_active_instance(
 
     logger.debug("active_instance_written pointer=%s instance=%s", target, resolved_dir)
     return target
+
+
+def sanitize_restart_announce(raw: str | None, *, max_len: int = 200) -> str | None:
+    """Normalize an optional one-shot post-restart TTS announcement phrase."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = " ".join(raw.split()).strip()
+    if not cleaned:
+        return None
+    return cleaned[:max_len].rstrip()
+
+
+def write_restart_request(
+    logs_dir: Path | str,
+    *,
+    reason: str = "config_updated",
+    source: str = "cli_self_restart",
+    announce: str | None = None,
+) -> Path:
+    """Atomically write ``<logs_dir>/.restart-request.json`` using the shared v1 schema."""
+    target_dir = Path(logs_dir).expanduser().resolve()
+    target = target_dir / RESTART_REQUEST_FILENAME
+    payload: dict[str, Any] = {
+        "version": 1,
+        "requested_at": time.time(),
+        "reason": str(reason or "config_updated"),
+        "source": str(source or "cli_self_restart"),
+    }
+    cleaned_announce = sanitize_restart_announce(announce)
+    if cleaned_announce is not None:
+        payload["announce"] = cleaned_announce
+    serialized = json.dumps(payload, ensure_ascii=False) + "\n"
+
+    with _CONFIG_SAVE_LOCK:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(target_dir),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, target)
+        except Exception:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink()
+            raise
+
+    return target
+
+
+def read_restart_request(path: Path | str) -> dict[str, Any] | None:
+    """Safely read a ``.restart-request.json`` payload, returning ``None`` on error."""
+    target = Path(path).expanduser()
+    if not target.is_file():
+        return None
+    try:
+        parsed = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def find_raw_secrets(obj: Any, prefix: str = "") -> list[str]:
+    """Recursively return dotted paths of forbidden raw secret keys with non-empty values."""
+    found: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key_str = str(k)
+            path = f"{prefix}.{key_str}" if prefix else key_str
+            if key_str.strip().lower() in _FORBIDDEN_SECRET_KEYS and v not in (None, ""):
+                found.append(path)
+            elif isinstance(v, (dict, list)):
+                found.extend(find_raw_secrets(v, path))
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            if isinstance(item, (dict, list)):
+                found.extend(find_raw_secrets(item, f"{prefix}[{idx}]"))
+    return found
+
+
+def validate_config_file(config_path: Path | str) -> tuple[bool, list[str]]:
+    """Validate an existing ``config.json`` strictly (JSON syntax, schema, zero raw secrets)."""
+    resolved = Path(config_path).expanduser()
+    if not resolved.exists():
+        return True, []
+    try:
+        raw_text = resolved.read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, [f"Invalid JSON in {resolved}: {exc}"]
+
+    if not isinstance(raw, dict):
+        return False, [f"Root of {resolved} must be a JSON object, got {type(raw).__name__}."]
+
+    errors: list[str] = []
+    secret_paths = find_raw_secrets(raw)
+    if secret_paths:
+        errors.append(
+            f"Raw secret keys are forbidden in config.json ({', '.join(secret_paths)}); move secrets to ./.env."
+        )
+
+    if "tts_speed" in raw and raw["tts_speed"] is not None:
+        val = raw["tts_speed"]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(float(val))
+            or not (_TTS_SPEED_MIN <= float(val) <= _TTS_SPEED_MAX)
+        ):
+            errors.append(f"Invalid tts_speed {val!r}: expected float in [0.6, 2.0].")
+
+    if "reconnect_greeting" in raw and raw["reconnect_greeting"] is not None:
+        if not isinstance(raw["reconnect_greeting"], bool):
+            errors.append(
+                f"Invalid reconnect_greeting {raw['reconnect_greeting']!r}: expected boolean."
+            )
+
+    if "reconnect_greeting_text" in raw and raw["reconnect_greeting_text"] is not None:
+        if not isinstance(raw["reconnect_greeting_text"], str):
+            errors.append("Invalid reconnect_greeting_text: expected string or null.")
+
+    for section, model_cls in (
+        ("thresholds", DuplexThresholds),
+        ("coordinator_agent", CoordinatorAgentConfig),
+        ("worker_agent", WorkerAgentConfig),
+        ("backends", BackendsConfig),
+    ):
+        if section in raw and raw[section] is not None:
+            if not isinstance(raw[section], dict):
+                errors.append(f"Section {section!r} must be a JSON object.")
+                continue
+            try:
+                model_cls.model_validate(raw[section])
+            except ValidationError as exc:
+                errors.append(f"Invalid {section}: {exc.errors()[0].get('msg', str(exc))}")
+
+    return (len(errors) == 0), errors
 
 
 def normalize_agent_plugin_id(
@@ -955,7 +1098,9 @@ class AppConfig(BaseSettings):
     proactive_buffer_ttl_seconds: float = 120.0
     proactive_buffer_max_items: int = 16
 
-    # Optional reconnect greeting (synthesized directly via TTS when non-None)
+    # One-shot post-restart return greeting (spoken once on first ready WS
+    # reconnect after a planned restart; never triggered on cold launch or
+    # transient network-blip reconnects).
     reconnect_greeting: bool = True
     reconnect_greeting_text: str | None = None
     reconnect_greeting_delay_ms: int = 350
@@ -1097,17 +1242,23 @@ __all__ = [
     "CoordinatorAgentConfig",
     "DuplexThresholds",
     "LEGACY_XDG_CONFIG_FILE",
+    "RESTART_REQUEST_FILENAME",
     "WorkerAgentConfig",
     "_FORBIDDEN_SECRET_KEYS",
+    "find_raw_secrets",
     "load_dotenv_if_present",
     "load_persisted_config",
     "normalize_agent_plugin_id",
     "read_active_instance",
+    "read_restart_request",
     "resolve_active_instance_file",
     "resolve_config_path",
     "resolve_instance_dir",
     "resolve_logs_dir",
     "resolve_sessions_dir",
+    "sanitize_restart_announce",
     "save_persisted_config",
+    "validate_config_file",
     "write_active_instance",
+    "write_restart_request",
 ]

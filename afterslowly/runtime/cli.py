@@ -36,12 +36,15 @@ from afterslowly.core.config import (
     CoordinatorAgentConfig,
     DuplexThresholds,
     WorkerAgentConfig,
-    _FORBIDDEN_SECRET_KEYS,
+    load_dotenv_if_present,
     normalize_agent_plugin_id,
     read_active_instance,
     resolve_active_instance_file,
     resolve_config_path,
+    sanitize_restart_announce,
+    validate_config_file,
     write_active_instance,
+    write_restart_request,
 )
 from afterslowly.core.registry import PluginRegistry, get_default_registry
 from afterslowly.runtime.probe import (
@@ -360,64 +363,41 @@ def _inspect_config_warnings(config_path: Path) -> list[str]:
     return warnings
 
 
-def _find_raw_secrets(obj: Any, prefix: str = "") -> list[str]:
-    found: list[str] = []
-    if isinstance(obj, dict):
-        for k, v in obj.items():
-            key_str = str(k)
-            path = f"{prefix}.{key_str}" if prefix else key_str
-            if key_str.strip().lower() in _FORBIDDEN_SECRET_KEYS and v not in (None, ""):
-                found.append(path)
-            elif isinstance(v, (dict, list)):
-                found.extend(_find_raw_secrets(v, path))
-    elif isinstance(obj, list):
-        for idx, item in enumerate(obj):
-            if isinstance(item, (dict, list)):
-                found.extend(_find_raw_secrets(item, f"{prefix}[{idx}]"))
-    return found
+_validate_config_file = validate_config_file
 
 
-def _validate_config_file(config_path: Path) -> tuple[bool, list[str]]:
-    """Validate an existing ``config.json`` strictly (JSON syntax, schema, zero raw secrets)."""
-    if not config_path.exists():
-        return True, []
-    try:
-        raw_text = config_path.read_text(encoding="utf-8")
-        raw = json.loads(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return False, [f"Invalid JSON in {config_path}: {exc}"]
+def _resolve_operational_config_file(
+    raw_config_file: str | None,
+    *,
+    is_worker: bool = False,
+) -> str | Path | None:
+    """Resolve config path for operational commands (probe/doctor/status/stop/restart).
 
-    if not isinstance(raw, dict):
-        return False, [f"Root of {config_path} must be a JSON object, got {type(raw).__name__}."]
-
-    errors: list[str] = []
-    secret_paths = _find_raw_secrets(raw)
-    if secret_paths:
-        errors.append(
-            f"Raw secret keys are forbidden in config.json ({', '.join(secret_paths)}); move secrets to ./.env."
-        )
-
-    if "tts_speed" in raw and raw["tts_speed"] is not None:
-        val = raw["tts_speed"]
-        if isinstance(val, bool) or not isinstance(val, (int, float)) or not (0.6 <= float(val) <= 2.0):
-            errors.append(f"Invalid tts_speed {val!r}: expected float in [0.6, 2.0].")
-
-    for section, model_cls in (
-        ("thresholds", DuplexThresholds),
-        ("coordinator_agent", CoordinatorAgentConfig),
-        ("worker_agent", WorkerAgentConfig),
-        ("backends", BackendsConfig),
-    ):
-        if section in raw and raw[section] is not None:
-            if not isinstance(raw[section], dict):
-                errors.append(f"Section {section!r} must be a JSON object.")
-                continue
-            try:
-                model_cls.model_validate(raw[section])
-            except ValidationError as exc:
-                errors.append(f"Invalid {section}: {exc.errors()[0].get('msg', str(exc))}")
-
-    return (len(errors) == 0), errors
+    Falls back to ``AFTERSLOWLY_INSTANCE_DIR`` or ``active-instance`` only when
+    ``--config-file``, ``DUPLEX_CONFIG_FILE``, ``./config.json``, and a local
+    PID file in ``./logs/`` are all absent.
+    """
+    if raw_config_file is not None and str(raw_config_file).strip():
+        return raw_config_file
+    if os.environ.get("DUPLEX_CONFIG_FILE", "").strip():
+        return None
+    cwd = Path.cwd()
+    if (cwd / "config.json").exists():
+        return None
+    pid_name = "worker.pid" if is_worker else "runtime.pid"
+    if (cwd / "logs" / pid_name).exists():
+        return None
+    env_inst = os.environ.get("AFTERSLOWLY_INSTANCE_DIR", "").strip()
+    if env_inst:
+        candidate = Path(env_inst).expanduser().resolve() / "config.json"
+        if candidate.is_file():
+            return candidate
+    active_dir = read_active_instance()
+    if active_dir is not None:
+        candidate = active_dir.expanduser().resolve() / "config.json"
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _load_app_config(
@@ -669,12 +649,136 @@ def _spawn_daemon_process(
     return proc
 
 
-def _terminate_pid(pid: int, *, timeout_s: float = 10.0, force: bool = False) -> bool:
+def _get_parent_pid(pid: int) -> int | None:
+    """Return the parent PID of ``pid``, or ``None`` if unavailable."""
+    if pid <= 1:
+        return None
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            text = proc_stat.read_text(encoding="utf-8", errors="replace")
+            rparen = text.rfind(")")
+            if rparen != -1:
+                fields = text[rparen + 2 :].split()
+                if len(fields) >= 2:
+                    ppid = int(fields[1])
+                    return ppid if ppid > 0 else None
+        except (OSError, ValueError):
+            return None
+    try:
+        res = subprocess.run(
+            ["ps", "-o", "ppid=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if res.returncode != 0:
+            return None
+        raw = res.stdout.strip()
+        if not raw:
+            return None
+        ppid = int(raw.splitlines()[0].strip())
+        return ppid if ppid > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def _is_ancestor_pid(target_pid: int, *, max_hops: int = 32) -> bool:
+    """Return True if ``target_pid`` is the current process or an ancestor within ``max_hops``."""
+    if target_pid <= 0:
+        return False
+    if target_pid == os.getpid() or target_pid == os.getppid():
+        return True
+    curr = os.getppid()
+    seen: set[int] = {os.getpid()}
+    for _ in range(max_hops):
+        if curr <= 1 or curr in seen:
+            return False
+        seen.add(curr)
+        if curr == target_pid:
+            return True
+        nxt = _get_parent_pid(curr)
+        if nxt is None:
+            return False
+        curr = nxt
+    return False
+
+
+_POST_RESTART_ENV = "AFTERSLOWLY_POST_RESTART"
+_POST_RESTART_AT_ENV = "AFTERSLOWLY_POST_RESTART_AT"
+_POST_RESTART_ANNOUNCE_ENV = "AFTERSLOWLY_POST_RESTART_ANNOUNCE"
+
+
+def _pop_post_restart_handoff() -> tuple[bool, str | None, float | None]:
+    """Consume one-shot post-restart handoff env vars so child processes never inherit them."""
+    raw_flag = (os.environ.pop(_POST_RESTART_ENV, "") or "").strip().lower()
+    raw_at = (os.environ.pop(_POST_RESTART_AT_ENV, "") or "").strip()
+    raw_announce = os.environ.pop(_POST_RESTART_ANNOUNCE_ENV, None)
+    if raw_flag not in ("1", "true", "yes"):
+        return False, None, None
+    parsed_at: float | None = None
+    if raw_at:
+        with contextlib.suppress(ValueError):
+            parsed_at = float(raw_at)
+    return True, sanitize_restart_announce(raw_announce), parsed_at
+
+
+def _exec_self_restart(
+    *,
+    host: str,
+    port: int,
+    config_file: Path,
+    loaded_dotenv_keys: Sequence[str] = (),
+    announce: str | None = None,
+) -> NoReturn:
+    """Replace the current runtime process in-place (keeping the exact same PID)."""
+    for key in loaded_dotenv_keys:
+        os.environ.pop(key, None)
+    resolved_cfg = str(config_file.expanduser().resolve())
+    os.environ["DUPLEX_CONFIG_FILE"] = resolved_cfg
+    os.environ[_POST_RESTART_ENV] = "1"
+    os.environ[_POST_RESTART_AT_ENV] = f"{time.time():.6f}"
+    cleaned_announce = sanitize_restart_announce(announce)
+    if cleaned_announce is not None:
+        os.environ[_POST_RESTART_ANNOUNCE_ENV] = cleaned_announce
+    else:
+        os.environ.pop(_POST_RESTART_ANNOUNCE_ENV, None)
+    with contextlib.suppress(Exception):
+        sys.stdout.flush()
+    with contextlib.suppress(Exception):
+        sys.stderr.flush()
+    argv = [
+        sys.executable,
+        "-m",
+        "afterslowly.runtime.cli",
+        "start",
+        "--host",
+        str(host),
+        "--port",
+        str(port),
+        "--config-file",
+        resolved_cfg,
+    ]
+    os.execv(sys.executable, argv)
+
+
+def _terminate_pid(
+    pid: int,
+    *,
+    timeout_s: float = 10.0,
+    force: bool = False,
+    raise_on_permission_error: bool = False,
+) -> bool:
     """Send SIGTERM (and optionally SIGKILL on timeout) and wait for exit."""
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        if raise_on_permission_error:
+            raise
+        return not _is_pid_alive(pid)
     except OSError:
         return not _is_pid_alive(pid)
 
@@ -962,14 +1066,25 @@ def _cmd_discover(args: argparse.Namespace, registry: PluginRegistry) -> int:
 
 
 def _cmd_probe(args: argparse.Namespace, registry: PluginRegistry) -> int:
-    cfg = _load_app_config(args.config_file, strict=True)
+    probe_kind = getattr(args, "kind", "auto")
+    if (
+        args.config_file is None
+        and getattr(args, "plugin", None)
+        and (Path.cwd() / "connectors").is_dir()
+    ):
+        op_config_file: str | Path | None = None
+    else:
+        op_config_file = _resolve_operational_config_file(
+            args.config_file, is_worker=(probe_kind == "worker")
+        )
+    cfg = _load_app_config(op_config_file, strict=True)
     ensure_instance_dir_on_sys_path(cfg.instance_dir)
     plugin_id, plugin_cfg = _build_coordinator_from_args(args, cfg)
-    probe_kind = getattr(args, "kind", "auto")
     probe = AgentCapabilityProbe(
         timeout_s=args.timeout,
         cancel_budget_ms=args.cancel_budget_ms,
         probe_tools=args.probe_tools,
+        startup_only=bool(getattr(args, "startup_only", False)),
     )
     report = asyncio.run(
         probe.probe_plugin(
@@ -1102,11 +1217,12 @@ def _check_speech_backends(
 
 
 def _cmd_doctor(args: argparse.Namespace, registry: PluginRegistry) -> int:
-    resolved_cfg = resolve_config_path(args.config_file)
+    op_config_file = _resolve_operational_config_file(args.config_file)
+    resolved_cfg = resolve_config_path(op_config_file)
     config_exists = resolved_cfg.exists()
     config_ok, config_errors = _validate_config_file(resolved_cfg)
     config_warnings = _inspect_config_warnings(resolved_cfg) if config_exists else []
-    cfg = _load_app_config(args.config_file, strict=False)
+    cfg = _load_app_config(op_config_file, strict=False)
     ensure_instance_dir_on_sys_path(cfg.instance_dir)
 
     discovery = discover_environment(
@@ -1794,6 +1910,8 @@ def _launch_daemon_service(
     headers: dict[str, str] | None = None,
     extra_data: dict[str, Any] | None = None,
     uses_local_mlx: bool = False,
+    strip_env_keys: Sequence[str] = (),
+    extra_env: dict[str, str] | None = None,
     stop_hint: str,
     status_hint: str,
     ready_next_action: str,
@@ -1823,6 +1941,13 @@ def _launch_daemon_service(
             pid_file.unlink()
 
     env = dict(os.environ)
+    for key in strip_env_keys:
+        env.pop(key, None)
+    env.pop(_POST_RESTART_ENV, None)
+    env.pop(_POST_RESTART_AT_ENV, None)
+    env.pop(_POST_RESTART_ANNOUNCE_ENV, None)
+    if extra_env:
+        env.update(extra_env)
     resolved_cfg = str(cfg.config_file.expanduser().resolve())
     env["DUPLEX_CONFIG_FILE"] = resolved_cfg
     child_cmd = [
@@ -1954,8 +2079,18 @@ def _cmd_start(
     *,
     command_override: str | None = None,
     extra_data_override: dict[str, Any] | None = None,
+    preloaded_dotenv_keys: Sequence[str] | None = None,
+    post_restart: bool = False,
+    post_restart_announce: str | None = None,
 ) -> int:
     command_name = command_override or ("serve" if args.command == "serve" else "start")
+    resolved_cfg_path = resolve_config_path(args.config_file)
+    newly_loaded_dotenv_keys = list(
+        load_dotenv_if_present(resolved_cfg_path.parent / ".env").keys()
+    )
+    loaded_dotenv_keys = list(
+        dict.fromkeys([*(preloaded_dotenv_keys or ()), *newly_loaded_dotenv_keys])
+    )
     cfg = _load_app_config(args.config_file, strict=True)
     if not cfg.config_file.exists() and _is_source_repo_root(cfg.instance_dir):
         init_cmd = _recommended_init_command(cfg.config_file)
@@ -1985,18 +2120,76 @@ def _cmd_start(
 
         from afterslowly.runtime.server import create_app
 
-        uvicorn.run(
-            create_app(config=cfg),
+        resolved_cfg_str = str(cfg.config_file.expanduser().resolve())
+        env_post_restart, env_post_announce, env_post_at = _pop_post_restart_handoff()
+        effective_post_restart = bool(post_restart or env_post_restart)
+        effective_post_announce = sanitize_restart_announce(post_restart_announce) or env_post_announce
+        effective_post_at = env_post_at if env_post_restart else (time.time() if effective_post_restart else None)
+
+        os.environ["AFTERSLOWLY_RUNTIME_PID"] = str(os.getpid())
+        os.environ["AFTERSLOWLY_INSTANCE_DIR"] = str(cfg.instance_dir.resolve())
+        os.environ["DUPLEX_CONFIG_FILE"] = resolved_cfg_str
+
+        pid_file = cfg.logs_dir / "runtime.pid"
+        cur_pid, cur_port = _read_pid_and_port(pid_file)
+        if cur_pid is not None and cur_pid != os.getpid() and _is_pid_alive(cur_pid):
+            owns_pid_file = False
+        else:
+            owns_pid_file = True
+            if cur_pid != os.getpid() or cur_port != port:
+                with contextlib.suppress(OSError):
+                    pid_file.parent.mkdir(parents=True, exist_ok=True)
+                    pid_file.write_text(f"{os.getpid()}\n{port}\n", encoding="utf-8")
+
+        app = create_app(
+            config=cfg,
+            post_restart_pending=effective_post_restart,
+            post_restart_announce=effective_post_announce,
+            post_restart_at=effective_post_at,
+        )
+        uv_config = uvicorn.Config(
+            app,
             host=host,
             port=port,
             ws_ping_interval=20,
             ws_ping_timeout=20,
+            timeout_graceful_shutdown=3,
         )
+        server = uvicorn.Server(uv_config)
+        app.state.uvicorn_server = server
+        try:
+            server.run()
+        finally:
+            if (
+                owns_pid_file
+                and not getattr(app.state, "restart_requested", False)
+                and _read_pid_file(pid_file) == os.getpid()
+            ):
+                with contextlib.suppress(OSError):
+                    pid_file.unlink()
+        if getattr(app.state, "restart_requested", False):
+            _exec_self_restart(
+                host=host,
+                port=port,
+                config_file=cfg.config_file,
+                loaded_dotenv_keys=loaded_dotenv_keys,
+                announce=getattr(app.state, "restart_announce", None),
+            )
         return EXIT_OK
 
     uses_mlx = _uses_local_mlx(cfg)
     raw_timeout = getattr(args, "timeout", None)
     timeout_s = float(raw_timeout) if raw_timeout is not None else (180.0 if uses_mlx else 30.0)
+
+    daemon_extra_env: dict[str, str] | None = None
+    if post_restart:
+        daemon_extra_env = {
+            _POST_RESTART_ENV: "1",
+            _POST_RESTART_AT_ENV: f"{time.time():.6f}",
+        }
+        cleaned_announce = sanitize_restart_announce(post_restart_announce)
+        if cleaned_announce is not None:
+            daemon_extra_env[_POST_RESTART_ANNOUNCE_ENV] = cleaned_announce
 
     p_host = _probe_host(host)
     extra_data = {"ws_url": f"ws://{p_host}:{port}/ws/duplex?v=1", **(extra_data_override or {})}
@@ -2017,6 +2210,8 @@ def _cmd_start(
         is_fatal=lambda _c, p: "RUNTIME_LOAD_ERROR" if p.get("phase") == "error" else None,
         extra_data=extra_data,
         uses_local_mlx=uses_mlx,
+        strip_env_keys=loaded_dotenv_keys,
+        extra_env=daemon_extra_env,
         stop_hint="afterslowly stop --json",
         status_hint="afterslowly status --json",
         ready_next_action=f"Launch AfterSlowly.app (`open -a AfterSlowly` -> http://{p_host}:{port}) or check `afterslowly status --json`.",
@@ -2024,7 +2219,10 @@ def _cmd_start(
 
 
 def _cmd_stop(args: argparse.Namespace, _registry: PluginRegistry) -> int:
-    cfg = _load_app_config(args.config_file, strict=False)
+    op_config_file = _resolve_operational_config_file(
+        args.config_file, is_worker=bool(args.worker)
+    )
+    cfg = _load_app_config(op_config_file, strict=False)
     default_pid_name = "worker.pid" if args.worker else "runtime.pid"
     pid_file = Path(args.pid_file).expanduser() if args.pid_file else (cfg.logs_dir / default_pid_name)
     pid, pid_port = _read_pid_and_port(pid_file)
@@ -2103,7 +2301,15 @@ def _cmd_stop(args: argparse.Namespace, _registry: PluginRegistry) -> int:
 
 def _cmd_restart(args: argparse.Namespace, registry: PluginRegistry) -> int:
     is_worker = bool(getattr(args, "worker", False))
-    cfg = _load_app_config(args.config_file, strict=not is_worker)
+    op_config_file = _resolve_operational_config_file(
+        args.config_file, is_worker=is_worker
+    )
+    preloaded_dotenv_keys = list(
+        load_dotenv_if_present(resolve_config_path(op_config_file).parent / ".env").keys()
+    )
+    cfg = _load_app_config(op_config_file, strict=not is_worker)
+    if args.config_file is None and op_config_file is not None:
+        args.config_file = str(op_config_file)
     if not is_worker and not cfg.config_file.exists() and _is_source_repo_root(cfg.instance_dir):
         init_cmd = _recommended_init_command(cfg.config_file)
         reason = f"No config.json found in source repository root {cfg.instance_dir}."
@@ -2128,12 +2334,66 @@ def _cmd_restart(args: argparse.Namespace, registry: PluginRegistry) -> int:
     existing_pid, existing_port = _read_pid_and_port(pid_file)
     was_running = _is_pid_alive(existing_pid)
 
-    if was_running and existing_pid is not None:
-        stopped = _terminate_pid(
-            existing_pid,
-            timeout_s=float(getattr(args, "stop_timeout", 10.0)),
-            force=bool(getattr(args, "force", False)),
+    announce_text = sanitize_restart_announce(getattr(args, "announce", None))
+
+    def _schedule_self_restart(source: str) -> int:
+        trigger_file = write_restart_request(
+            cfg.logs_dir,
+            reason="config_updated",
+            source=source,
+            announce=announce_text,
         )
+        data: dict[str, Any] = {
+            "restarted": True,
+            "was_running": True,
+            "mode": "self_exec",
+            "scheduled": True,
+            "pid": existing_pid,
+            "port": existing_port if existing_port is not None else cfg.port,
+            "config_file": str(cfg.config_file),
+            "trigger_file": str(trigger_file),
+        }
+        if announce_text is not None:
+            data["announce"] = announce_text
+        next_action = (
+            "Briefly tell the user the service is restarting and will reconnect "
+            "automatically in a few seconds, then end your turn."
+        )
+        if args.json:
+            _emit_json(
+                _envelope(
+                    ok=True,
+                    command="restart",
+                    data=data,
+                    next_action=next_action,
+                )
+            )
+        else:
+            print(
+                f"Scheduled graceful in-place restart for runtime (PID {existing_pid}) via {trigger_file}."
+            )
+        return EXIT_OK
+
+    if was_running and existing_pid is not None:
+        if not is_worker:
+            is_self_restart = (
+                bool(getattr(args, "graceful", False))
+                or os.environ.get("AFTERSLOWLY_RUNTIME_PID", "").strip() == str(existing_pid)
+                or _is_ancestor_pid(existing_pid)
+            )
+            if is_self_restart:
+                return _schedule_self_restart("cli_self_restart")
+
+        try:
+            stopped = _terminate_pid(
+                existing_pid,
+                timeout_s=float(getattr(args, "stop_timeout", 10.0)),
+                force=bool(getattr(args, "force", False)),
+                raise_on_permission_error=not is_worker,
+            )
+        except PermissionError:
+            return _schedule_self_restart("cli_eperm_fallback")
+
         if not stopped:
             next_action = f"Retry `afterslowly stop {'--worker ' if is_worker else ''}--force --json` to terminate PID {existing_pid}."
             if args.json:
@@ -2162,6 +2422,33 @@ def _cmd_restart(args: argparse.Namespace, registry: PluginRegistry) -> int:
         with contextlib.suppress(OSError):
             pid_file.unlink()
 
+    if not is_worker and bool(getattr(args, "graceful", False)) and not was_running:
+        reason = f"No running runtime daemon found (checked {pid_file})."
+        next_action = "Run `afterslowly start --daemon --json` to launch the runtime."
+        data = {
+            "restarted": False,
+            "was_running": False,
+            "scheduled": False,
+            "pid": existing_pid,
+            "port": existing_port if existing_port is not None else cfg.port,
+            "config_file": str(cfg.config_file),
+            "pid_file": str(pid_file),
+        }
+        if args.json:
+            _emit_json(
+                _envelope(
+                    ok=False,
+                    command="restart",
+                    data=data,
+                    error_code="NOT_RUNNING",
+                    reason=reason,
+                    next_action=next_action,
+                )
+            )
+        else:
+            print(f"Error: {reason}\nNext: {next_action}")
+        return EXIT_RUNTIME_ERROR
+
     if args.port is None and existing_port is not None:
         args.port = existing_port
 
@@ -2188,12 +2475,18 @@ def _cmd_restart(args: argparse.Namespace, registry: PluginRegistry) -> int:
         registry,
         command_override="restart",
         extra_data_override=restart_meta,
+        preloaded_dotenv_keys=preloaded_dotenv_keys,
+        post_restart=was_running,
+        post_restart_announce=announce_text if was_running else None,
     )
 
 
 def _cmd_status(args: argparse.Namespace, _registry: PluginRegistry) -> int:
-    cfg = _load_app_config(args.config_file, strict=False)
     is_worker = bool(args.worker)
+    op_config_file = _resolve_operational_config_file(
+        args.config_file, is_worker=is_worker
+    )
+    cfg = _load_app_config(op_config_file, strict=False)
     default_pid_name = "worker.pid" if is_worker else "runtime.pid"
     default_log_name = "worker.log" if is_worker else "runtime.log"
     pid_file = Path(args.pid_file).expanduser() if args.pid_file else (cfg.logs_dir / default_pid_name)
@@ -2510,6 +2803,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_probe.add_argument("--api-key-env", default=None, help="Optional API-key env var name.")
     p_probe.add_argument("--option", action="append", default=None, help="Adapter option (repeatable).")
     p_probe.add_argument("--probe-tools", action="store_true", help="Include read-only tool check (P8).")
+    p_probe.add_argument(
+        "--startup-only",
+        action="store_true",
+        help="Run only startup & health check (P1), skipping live LLM turns (P2–P8).",
+    )
     p_probe.add_argument("--timeout", type=float, default=15.0, help="Per-step timeout in seconds.")
     p_probe.add_argument("--cancel-budget-ms", type=float, default=500.0, help="Ideal cancel latency budget in ms.")
     p_probe.add_argument("--config-file", default=None, help="Override config.json path.")
@@ -2576,6 +2874,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_restart.add_argument("--host", default=None, help="Bind host (default from config: 127.0.0.1).")
     p_restart.add_argument("--port", type=int, default=None, help="Bind port (preserves previous daemon port if unset).")
     p_restart.add_argument("--daemon", action="store_true", help="Run detached in background and wait for readiness.")
+    p_restart.add_argument(
+        "--graceful",
+        action="store_true",
+        help="Schedule an in-place graceful self-restart via logs/.restart-request.json (waits for active turns, keeps same PID).",
+    )
+    p_restart.add_argument(
+        "--announce",
+        default=None,
+        help="Optional short phrase spoken once via TTS on first reconnect after this restart.",
+    )
     p_restart.add_argument(
         "--timeout",
         type=float,

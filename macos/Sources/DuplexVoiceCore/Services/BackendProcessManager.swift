@@ -16,21 +16,56 @@ public final class BackendProcessManager {
         }
     }
 
+    public struct RestartRequestPayload: Codable, Equatable, Sendable {
+        public let version: Int
+        public let requestedAt: Double
+        public let reason: String
+        public let source: String
+        public let announce: String?
+
+        enum CodingKeys: String, CodingKey {
+            case version
+            case requestedAt = "requested_at"
+            case reason
+            case source
+            case announce
+        }
+
+        public init(
+            version: Int = 1,
+            requestedAt: Double = Date().timeIntervalSince1970,
+            reason: String = "desktop_restart",
+            source: String = "macos_app",
+            announce: String? = nil
+        ) {
+            self.version = version
+            self.requestedAt = requestedAt
+            self.reason = reason
+            self.source = source
+            self.announce = announce
+        }
+    }
+
     public nonisolated static let instanceDirDefaultsKey = "afterslowly.instance_dir"
     public nonisolated static let legacyInstanceDirDefaultsKey = "duplex.desktop.instance_dir"
+    public nonisolated static let restartRequestRelativePath = "logs/.restart-request.json"
 
     public private(set) var endpoint: AppEndpointConfig
     private let store: CompanionStore
     private let session: URLSession
     private let defaults: UserDefaults
+    private let environment: [String: String]?
 
     private var managedProcess: Process?
     private var logFileHandle: FileHandle?
     private var monitorTask: Task<Void, Never>?
     private var isStopping: Bool = false
     private var isLaunchingProcess: Bool = false
+    private var isRestartingBackend: Bool = false
     private var hasAttemptedAutoStart: Bool = false
     private var autoLaunchIfOffline: Bool = true
+    private var externalRestartGraceUntilUptime: TimeInterval = 0
+    private var sawExternalRestartTransition: Bool = false
 
     /// True only when pointing at a local loopback address; remote/LAN hosts run in thin-client mode.
     public var shouldManageLocalBackend: Bool {
@@ -41,11 +76,13 @@ public final class BackendProcessManager {
         endpoint: AppEndpointConfig = AppEndpointConfig(),
         store: CompanionStore,
         session: URLSession? = nil,
-        defaults: UserDefaults = .standard
+        defaults: UserDefaults = .standard,
+        environment: [String: String]? = nil
     ) {
         self.endpoint = endpoint
         self.store = store
         self.defaults = defaults
+        self.environment = environment
 
         if let session {
             self.session = session
@@ -63,6 +100,8 @@ public final class BackendProcessManager {
             shutdownIfManaged()
             self.endpoint = newEndpoint
         }
+        externalRestartGraceUntilUptime = 0
+        sawExternalRestartTransition = false
         store.backendPhase = .disconnected
         store.models = [:]
         store.modelStatus = [:]
@@ -72,6 +111,10 @@ public final class BackendProcessManager {
     }
 
     public func startMonitoring(autoLaunchIfOffline: Bool = true) {
+        startMonitoring(autoLaunchIfOffline: autoLaunchIfOffline, initialPollDelay: nil)
+    }
+
+    private func startMonitoring(autoLaunchIfOffline: Bool, initialPollDelay: Duration?) {
         stopMonitoring()
         self.autoLaunchIfOffline = autoLaunchIfOffline
         isStopping = false
@@ -79,9 +122,13 @@ public final class BackendProcessManager {
 
         monitorTask = Task { [weak self] in
             guard let self else { return }
+            if let initialPollDelay {
+                try? await Task.sleep(for: initialPollDelay)
+            }
             while !Task.isCancelled && !self.isStopping {
                 let reachable = await self.pollHealthOnce()
-                let allowLocalLaunch = autoLaunchIfOffline && self.shouldManageLocalBackend
+                let inExternalRestartGrace = ProcessInfo.processInfo.systemUptime < self.externalRestartGraceUntilUptime
+                let allowLocalLaunch = autoLaunchIfOffline && self.shouldManageLocalBackend && !inExternalRestartGrace
                 if !reachable && allowLocalLaunch && !self.hasAttemptedAutoStart && self.managedProcess == nil && !self.isLaunchingProcess {
                     self.hasAttemptedAutoStart = true
                     await self.launchBackendProcessIfOffline()
@@ -97,6 +144,21 @@ public final class BackendProcessManager {
         monitorTask = nil
     }
 
+    /// Extends the external-restart grace window so background `/health` polling keeps `.starting`
+    /// and never spawns a duplicate local `afterslowly start` process while an externally running
+    /// CLI daemon performs an in-place `os.execv` self-restart.
+    public func beginExternalRestartGrace(durationSeconds: Double = 30.0) {
+        let targetUptime = ProcessInfo.processInfo.systemUptime + max(1.0, durationSeconds)
+        externalRestartGraceUntilUptime = max(externalRestartGraceUntilUptime, targetUptime)
+        sawExternalRestartTransition = false
+        if managedProcess == nil && shouldManageLocalBackend {
+            if case .error = store.backendPhase {
+                return
+            }
+            store.backendPhase = .starting
+        }
+    }
+
     public func restartManagedBackend() {
         guard shouldManageLocalBackend else {
             // Thin-client mode: never launch a local backend; simply clear error and refresh health polling.
@@ -109,8 +171,11 @@ public final class BackendProcessManager {
             startMonitoring(autoLaunchIfOffline: false)
             return
         }
+        guard !isRestartingBackend else { return }
+        isRestartingBackend = true
         Task { [weak self] in
             guard let self else { return }
+            defer { self.isRestartingBackend = false }
             let hadManagedProcess = (self.managedProcess != nil)
             self.stopMonitoring()
             self.store.clearLastError()
@@ -121,13 +186,52 @@ public final class BackendProcessManager {
                 self.store.backendPhase = .starting
                 self.hasAttemptedAutoStart = true
                 try? await Task.sleep(for: .milliseconds(250))
-                await self.launchBackendProcessIfOffline()
+                await self.launchBackendProcessIfOffline(isRestart: true)
             } else {
                 // External CLI daemon or offline: always check /health before spawning to prevent duplicate daemons.
                 self.isStopping = false
                 self.store.backendPhase = .starting
                 let alreadyReachable = await self.pollHealthOnce()
-                if !alreadyReachable {
+                if alreadyReachable {
+                    let resolvedEnv = self.environment ?? ProcessInfo.processInfo.environment
+                    if let instanceDir = Self.resolveInstanceDirectory(
+                        projectRoot: Self.resolveProjectRoot(),
+                        defaults: self.defaults,
+                        environment: resolvedEnv
+                    ) {
+                        do {
+                            try Self.writeRestartRequest(in: instanceDir)
+                            self.beginExternalRestartGrace(durationSeconds: 30.0)
+                            self.store.backendPhase = .starting
+                            self.store.showEphemeralNotice(
+                                "正在重启语音服务…",
+                                symbolName: "arrow.triangle.2.circlepath",
+                                durationSeconds: 4.0
+                            )
+                            self.startMonitoring(
+                                autoLaunchIfOffline: self.autoLaunchIfOffline,
+                                initialPollDelay: .milliseconds(600)
+                            )
+                            return
+                        } catch {
+                            let message = "请求重启服务失败：\(error.localizedDescription)"
+                            self.store.recordBackendError(message)
+                            self.store.showEphemeralNotice(
+                                message,
+                                symbolName: "exclamationmark.triangle",
+                                durationSeconds: 3.5
+                            )
+                        }
+                    } else {
+                        let message = "未找到语音服务实例目录，无法发送重启请求"
+                        self.store.recordBackendError(message)
+                        self.store.showEphemeralNotice(
+                            message,
+                            symbolName: "exclamationmark.triangle",
+                            durationSeconds: 3.5
+                        )
+                    }
+                } else {
                     self.hasAttemptedAutoStart = true
                     self.launchBackendProcess()
                 }
@@ -139,6 +243,8 @@ public final class BackendProcessManager {
     /// Terminates any app-managed backend process without blocking `@MainActor`.
     public func shutdownIfManaged() {
         isStopping = true
+        externalRestartGraceUntilUptime = 0
+        sawExternalRestartTransition = false
         stopMonitoring()
 
         guard let proc = managedProcess else { return }
@@ -161,6 +267,8 @@ public final class BackendProcessManager {
     /// Gracefully terminates any app-managed backend process using non-blocking `Task.sleep`.
     public func shutdownIfManagedAsync() async {
         isStopping = true
+        externalRestartGraceUntilUptime = 0
+        sawExternalRestartTransition = false
         stopMonitoring()
 
         guard let proc = managedProcess else { return }
@@ -205,6 +313,14 @@ public final class BackendProcessManager {
             }
 
             let decoded = try JSONDecoder().decode(BackendHealthResponse.self, from: data)
+            if ProcessInfo.processInfo.systemUptime < externalRestartGraceUntilUptime {
+                if !decoded.ready || decoded.phase == .loading {
+                    sawExternalRestartTransition = true
+                } else if sawExternalRestartTransition {
+                    externalRestartGraceUntilUptime = 0
+                    sawExternalRestartTransition = false
+                }
+            }
             store.applyHealthResponse(decoded)
             return true
         } catch {
@@ -219,7 +335,11 @@ public final class BackendProcessManager {
         if case .error = store.backendPhase {
             return
         }
-        if let proc = managedProcess, proc.isRunning {
+        let inExternalRestartGrace = ProcessInfo.processInfo.systemUptime < externalRestartGraceUntilUptime
+        if inExternalRestartGrace {
+            sawExternalRestartTransition = true
+        }
+        if (managedProcess?.isRunning == true) || inExternalRestartGrace {
             store.backendPhase = .starting
         } else {
             store.backendPhase = .disconnected
@@ -230,7 +350,7 @@ public final class BackendProcessManager {
         }
     }
 
-    private func launchBackendProcessIfOffline() async {
+    private func launchBackendProcessIfOffline(isRestart: Bool = false) async {
         guard shouldManageLocalBackend, managedProcess == nil, !isLaunchingProcess else {
             return
         }
@@ -242,10 +362,10 @@ public final class BackendProcessManager {
         guard !reachable, !isStopping, managedProcess == nil else {
             return
         }
-        launchBackendProcess()
+        launchBackendProcess(isRestart: isRestart)
     }
 
-    private func launchBackendProcess() {
+    private func launchBackendProcess(isRestart: Bool = false) {
         guard shouldManageLocalBackend, managedProcess == nil else {
             return
         }
@@ -277,6 +397,14 @@ public final class BackendProcessManager {
         env["DUPLEX_PORT"] = String(endpoint.port)
         env["AFTERSLOWLY_HOST"] = endpoint.host
         env["AFTERSLOWLY_PORT"] = String(endpoint.port)
+        if isRestart {
+            env["AFTERSLOWLY_POST_RESTART"] = "1"
+            env["AFTERSLOWLY_POST_RESTART_AT"] = String(format: "%.6f", Date().timeIntervalSince1970)
+        } else {
+            env.removeValue(forKey: "AFTERSLOWLY_POST_RESTART")
+            env.removeValue(forKey: "AFTERSLOWLY_POST_RESTART_AT")
+            env.removeValue(forKey: "AFTERSLOWLY_POST_RESTART_ANNOUNCE")
+        }
         let extraPath = "\(NSHomeDirectory())/.local/bin:/opt/homebrew/bin:/usr/local/bin"
         env["PATH"] = extraPath + ":" + (env["PATH"] ?? "/usr/bin:/bin")
         proc.environment = env
@@ -299,6 +427,35 @@ public final class BackendProcessManager {
             store.backendPhase = .error(message)
             store.recordBackendError(message)
         }
+    }
+
+    /// Atomically writes `<instanceDir>/logs/.restart-request.json` so a running CLI daemon
+    /// performs a graceful in-place `os.execv` self-restart without spawning a duplicate process.
+    @discardableResult
+    public nonisolated static func writeRestartRequest(
+        in instanceDir: URL,
+        reason: String = "desktop_restart",
+        source: String = "macos_app",
+        requestedAt: Double = Date().timeIntervalSince1970,
+        announce: String? = nil
+    ) throws -> URL {
+        let fm = FileManager.default
+        let logsDir = instanceDir.appendingPathComponent("logs", isDirectory: true)
+        try fm.createDirectory(at: logsDir, withIntermediateDirectories: true)
+
+        let targetURL = logsDir.appendingPathComponent(".restart-request.json", isDirectory: false)
+        let payload = RestartRequestPayload(
+            version: 1,
+            requestedAt: requestedAt,
+            reason: reason,
+            source: source,
+            announce: announce
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(payload)
+        try data.write(to: targetURL, options: .atomic)
+        return targetURL
     }
 
     /// Location of the single-line active instance pointer written by `afterslowly init`:

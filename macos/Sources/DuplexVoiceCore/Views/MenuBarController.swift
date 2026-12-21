@@ -456,14 +456,11 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         serverMenuItem.submenu = serverSubmenu
         menu.addItem(serverMenuItem)
 
-        let restartTitle: String
-        if endpoint.isRemote {
-            restartTitle = "刷新远端后端连接"
-        } else if store.backendManagedByApp {
-            restartTitle = "重启托管的本地后端"
-        } else {
-            restartTitle = "启动 / 刷新本地后端连接"
-        }
+        let restartTitle = Self.restartMenuItemTitle(
+            shouldManageLocalBackend: backendManager.shouldManageLocalBackend,
+            backendManagedByApp: store.backendManagedByApp,
+            backendPhase: store.backendPhase
+        )
         let restartItem = NSMenuItem(title: restartTitle, action: #selector(handleRestartBackend), keyEquivalent: "")
         restartItem.target = self
         menu.addItem(restartItem)
@@ -504,6 +501,23 @@ public final class MenuBarController: NSObject, NSMenuDelegate {
         case .controlOptionSpace:
             return [.control, .option]
         }
+    }
+
+    internal nonisolated static func restartMenuItemTitle(
+        shouldManageLocalBackend: Bool,
+        backendManagedByApp: Bool,
+        backendPhase: BackendConnectionPhase
+    ) -> String {
+        if !shouldManageLocalBackend {
+            return "刷新远端后端连接"
+        }
+        if backendManagedByApp {
+            return "重启托管的本地后端"
+        }
+        if backendPhase.isReady {
+            return "重启本地语音服务"
+        }
+        return "启动 / 刷新本地后端连接"
     }
 
     internal func formatModelSlotStatus(key: String) -> String {

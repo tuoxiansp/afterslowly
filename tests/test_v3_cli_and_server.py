@@ -1731,4 +1731,1086 @@ def test_server_configure_logging_configures_connectors_logger() -> None:
         conn.setLevel(saved_conn_level)
 
 
+# ---------------------------------------------------------------------------
+# 7. Graceful self-restart watcher, self-safe CLI restart, active-instance
+#    fallback, and isolated in-place os.execv E2E tests
+# ---------------------------------------------------------------------------
+
+
+def test_server_restart_watcher_valid_drains_broadcasts_and_invalid_aborts(
+    tmp_path: Path,
+) -> None:
+    import time as _time
+    from afterslowly.core.config import read_restart_request, write_restart_request
+
+    inst_dir = tmp_path / "watcher-inst"
+    inst_dir.mkdir(parents=True)
+    cfg_path = inst_dir / "config.json"
+    cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.2}), encoding="utf-8")
+
+    release_turn = asyncio.Event()
+
+    class _SlowTurnAgent(_StubAgent):
+        async def chat_stream(
+            self, user_text: str, cancel_event: CancelEvent | None = None
+        ) -> AsyncIterator[AgentChunk]:
+            while not release_turn.is_set():
+                if is_cancelled(cancel_event):
+                    return
+                await asyncio.sleep(0.01)
+            yield AgentChunk(text="Restarting now.", is_final=True)
+
+    class _DummyUvicornServer:
+        should_exit: bool = False
+
+    cfg = AppConfig(config_file=cfg_path, preload_models=False)
+    app = create_app(
+        config=cfg,
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_SlowTurnAgent(),
+        enable_restart_watcher=True,
+        restart_poll_interval_s=0.02,
+        restart_drain_timeout_s=3.0,
+    )
+    dummy_srv = _DummyUvicornServer()
+    app.state.uvicorn_server = dummy_srv
+
+    # Verify VoiceAgentMiddleware wired from server.py omits self-control prompt for tool-less agent (Finding #7)
+    assert isinstance(app.state.runtime.agent, VoiceAgentMiddleware)
+    assert "Self-Configuration & Graceful Self-Restart" not in app.state.runtime.agent.system_prompt
+    assert str(cfg_path.resolve()) not in app.state.runtime.agent.system_prompt
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/duplex?v=1") as ws:
+            s1 = ws.receive_json()
+            s2 = ws.receive_json()
+            assert s1["type"] == "session"
+            assert s2["type"] == "session" and s2["ready"] is True
+
+            # Case A: Invalid config.json aborts restart, unlinks trigger, emits CONFIG_INVALID
+            cfg_path.write_text("{broken json", encoding="utf-8")
+            trig = write_restart_request(
+                cfg.logs_dir, reason="config_updated", source="cli_self_restart"
+            )
+            assert trig.is_file()
+            err_ev = ws.receive_json()
+            assert err_ev["type"] == "error"
+            assert err_ev["code"] == "CONFIG_INVALID"
+            assert err_ev["recoverable"] is True
+            assert not trig.exists()
+            assert app.state.restart_requested is False
+            assert dummy_srv.should_exit is False
+
+            # Case B: Valid config + in-flight turn -> drains before broadcasting restarting
+            cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.5}), encoding="utf-8")
+            ws.send_json({"type": "text", "text": "change speed and restart"})
+            # Consume user transcript + thinking state
+            saw_thinking = False
+            for _ in range(10):
+                ev = ws.receive_json()
+                if ev["type"] == "state" and ev["state"] == "thinking":
+                    saw_thinking = True
+                    break
+            assert saw_thinking is True
+
+            trig2 = write_restart_request(
+                cfg.logs_dir, reason="config_updated", source="cli_self_restart"
+            )
+            assert read_restart_request(trig2) is not None
+            # Wait briefly while turn is still active: trigger consumed, draining active, NOT exited yet!
+            deadline = _time.monotonic() + 1.5
+            while trig2.exists() and _time.monotonic() < deadline:
+                _time.sleep(0.02)
+            assert not trig2.exists()
+            _time.sleep(0.08)
+            assert app.state.restart_requested is False
+            assert dummy_srv.should_exit is False
+            engine = next(iter(app.state.active_engines))
+            assert engine.restart_draining is True
+            assert engine.is_turn_active is True
+
+            # Release turn -> let TTS finish -> server drains and broadcasts state(reason="restarting")
+            async def _release() -> None:
+                release_turn.set()
+
+            client.portal.call(_release)
+
+            saw_restarting = False
+            for _ in range(30):
+                msg = ws.receive()
+                if msg.get("text"):
+                    ev = json.loads(msg["text"])
+                    if ev["type"] == "tts_done":
+                        ws.send_json({"type": "playback_done", "turn_id": ev["turn_id"]})
+                    elif ev["type"] == "state" and ev.get("reason") == "restarting":
+                        assert ev["state"] == "idle"
+                        saw_restarting = True
+                        break
+            assert saw_restarting is True
+
+            # Wait for watcher to set restart_requested & should_exit after WS flush
+            deadline2 = _time.monotonic() + 1.5
+            while not app.state.restart_requested and _time.monotonic() < deadline2:
+                _time.sleep(0.02)
+            assert app.state.restart_requested is True
+            assert dummy_srv.should_exit is True
+
+
+def test_cli_restart_self_detection_eperm_fallback_invalid_config_and_active_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from afterslowly.core.config import RESTART_REQUEST_FILENAME, read_restart_request, write_active_instance
+    from afterslowly.runtime.cli import _is_ancestor_pid, run_cli
+
+    inst_dir = tmp_path / "self-restart-inst"
+    (inst_dir / "logs").mkdir(parents=True)
+    cfg_path = inst_dir / "config.json"
+    cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.2}), encoding="utf-8")
+
+    # Spawn a harmless sleeping dummy process as the "running daemon PID"
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        pid_file = inst_dir / "logs" / "runtime.pid"
+        pid_file.write_text(f"{sleeper.pid}\n18765\n", encoding="utf-8")
+        trigger_path = inst_dir / "logs" / RESTART_REQUEST_FILENAME
+
+        # 1) Invalid config.json -> exit 2 BEFORE touching running daemon PID!
+        cfg_path.write_text("{corrupt", encoding="utf-8")
+        rc_bad = run_cli(["restart", "--config-file", str(cfg_path), "--json"])
+        out_bad = json.loads(capsys.readouterr().out)
+        assert rc_bad == 2
+        assert out_bad["ok"] is False
+        assert out_bad["error_code"] == "INVALID_CONFIG"
+        assert sleeper.poll() is None  # still alive!
+        assert not trigger_path.exists()
+
+        # Restore valid config
+        cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.3}), encoding="utf-8")
+
+        # 2) Explicit --graceful flag -> self_exec schedule
+        rc_grace = run_cli(["restart", "--graceful", "--config-file", str(cfg_path), "--json"])
+        out_grace = json.loads(capsys.readouterr().out)
+        assert rc_grace == 0
+        assert out_grace["ok"] is True
+        assert out_grace["data"]["mode"] == "self_exec"
+        assert out_grace["data"]["scheduled"] is True
+        assert out_grace["data"]["pid"] == sleeper.pid
+        req1 = read_restart_request(trigger_path)
+        assert req1 is not None and req1["version"] == 1 and req1["source"] == "cli_self_restart"
+        trigger_path.unlink()
+
+        # 3) AFTERSLOWLY_RUNTIME_PID == existing_pid -> automatic self_exec schedule
+        monkeypatch.setenv("AFTERSLOWLY_RUNTIME_PID", str(sleeper.pid))
+        rc_env = run_cli(["restart", "--config-file", str(cfg_path), "--json"])
+        out_env = json.loads(capsys.readouterr().out)
+        assert rc_env == 0
+        assert out_env["ok"] is True
+        assert out_env["data"]["mode"] == "self_exec"
+        assert out_env["data"]["scheduled"] is True
+        req2 = read_restart_request(trigger_path)
+        assert req2 is not None and req2["source"] == "cli_self_restart"
+        trigger_path.unlink()
+        monkeypatch.delenv("AFTERSLOWLY_RUNTIME_PID", raising=False)
+
+        # 4) _is_ancestor_pid detects own parent PID safely
+        assert _is_ancestor_pid(os.getppid()) is True
+        assert _is_ancestor_pid(sleeper.pid) is False
+
+        # 5) PermissionError on os.kill(SIGTERM) falls back cleanly to cli_eperm_fallback!
+        orig_kill = os.kill
+
+        def _deny_sigterm(pid: int, sig: int) -> None:
+            if pid == sleeper.pid and sig != 0:
+                raise PermissionError("Operation not permitted")
+            orig_kill(pid, sig)
+
+        monkeypatch.setattr(os, "kill", _deny_sigterm)
+        rc_eperm = run_cli(["restart", "--config-file", str(cfg_path), "--json"])
+        out_eperm = json.loads(capsys.readouterr().out)
+        assert rc_eperm == 0
+        assert out_eperm["ok"] is True
+        assert out_eperm["data"]["mode"] == "self_exec"
+        assert out_eperm["data"]["scheduled"] is True
+        req3 = read_restart_request(trigger_path)
+        assert req3 is not None and req3["source"] == "cli_eperm_fallback"
+        trigger_path.unlink()
+        monkeypatch.setattr(os, "kill", orig_kill)
+
+        # 6) Active-instance fallback from source repo root for doctor/status/restart/stop
+        fake_repo = tmp_path / "repo-root"
+        (fake_repo / "afterslowly").mkdir(parents=True)
+        (fake_repo / "afterslowly" / "__init__.py").write_text("__version__ = '0.1.0'\n", encoding="utf-8")
+        active_ptr = tmp_path / "active-instance-ptr"
+        write_active_instance(inst_dir, pointer_file=active_ptr)
+
+        env = dict(os.environ)
+        env["AFTERSLOWLY_ACTIVE_INSTANCE_FILE"] = str(active_ptr)
+        env.pop("DUPLEX_CONFIG_FILE", None)
+        env.pop("AFTERSLOWLY_INSTANCE_DIR", None)
+
+        cli_bin = Path(sys.executable).parent / "afterslowly"
+        cmd_prefix = (
+            [str(cli_bin)]
+            if cli_bin.is_file()
+            else [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, %r); from afterslowly.runtime.cli import main; main()" % str(REPO_ROOT),
+            ]
+        )
+
+        res_status = subprocess.run(
+            [*cmd_prefix, "status", "--json"],
+            cwd=str(fake_repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=25.0,
+            check=False,
+        )
+        assert res_status.returncode == 0, res_status.stderr or res_status.stdout
+        assert res_status.stderr == ""
+        st_body = json.loads(res_status.stdout)
+        assert st_body["data"]["pid"] == sleeper.pid
+        assert st_body["data"]["port"] == 18765
+
+        res_doc = subprocess.run(
+            [*cmd_prefix, "doctor", "--skip-probe", "--no-local-endpoints", "--json"],
+            cwd=str(fake_repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=25.0,
+            check=False,
+        )
+        assert res_doc.stderr == ""
+        doc_body = json.loads(res_doc.stdout)
+        assert Path(doc_body["data"]["config_file"]).resolve() == cfg_path.resolve()
+        assert doc_body["data"]["config_exists"] is True
+
+        res_restart = subprocess.run(
+            [*cmd_prefix, "restart", "--graceful", "--json"],
+            cwd=str(fake_repo),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=25.0,
+            check=False,
+        )
+        assert res_restart.returncode == 0, res_restart.stderr or res_restart.stdout
+        assert res_restart.stderr == ""
+        rs_body = json.loads(res_restart.stdout)
+        assert rs_body["ok"] is True
+        assert rs_body["data"]["mode"] == "self_exec"
+        assert Path(rs_body["data"]["config_file"]).resolve() == cfg_path.resolve()
+        assert trigger_path.is_file()
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+
+
+def test_cli_exec_self_restart_and_live_daemon_inplace_os_execv_same_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time as _time
+    import httpx
+    from afterslowly.runtime.cli import _exec_self_restart
+
+    # Part 1: Unit test _exec_self_restart env cleanup & argv construction
+    captured_exec: list[tuple[str, list[str]]] = []
+
+    def _fake_execv(path: str, argv: list[str]) -> None:
+        captured_exec.append((path, list(argv)))
+        raise RuntimeError("execv_intercepted")
+
+    monkeypatch.setenv("TEST_DOTENV_ONLY_KEY", "old_val")
+    monkeypatch.setenv("TEST_EXPLICIT_SHELL_KEY", "keep_val")
+    monkeypatch.setattr(os, "execv", _fake_execv)
+    cfg_unit = tmp_path / "u" / "config.json"
+    with pytest.raises(RuntimeError, match="execv_intercepted"):
+        _exec_self_restart(
+            host="127.0.0.1",
+            port=18765,
+            config_file=cfg_unit,
+            loaded_dotenv_keys=["TEST_DOTENV_ONLY_KEY"],
+        )
+    assert "TEST_DOTENV_ONLY_KEY" not in os.environ
+    assert os.environ.get("TEST_EXPLICIT_SHELL_KEY") == "keep_val"
+    assert os.environ.get("DUPLEX_CONFIG_FILE") == str(cfg_unit.resolve())
+    assert len(captured_exec) == 1
+    assert captured_exec[0][0] == sys.executable
+    assert captured_exec[0][1] == [
+        sys.executable,
+        "-m",
+        "afterslowly.runtime.cli",
+        "start",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "18765",
+        "--config-file",
+        str(cfg_unit.resolve()),
+    ]
+    monkeypatch.undo()
+
+    # Part 2: Real isolated live daemon in-place os.execv self-restart keeping exact SAME PID!
+    inst_dir = tmp_path / "live-exec-inst"
+    (inst_dir / "connectors").mkdir(parents=True)
+    (inst_dir / "connectors" / "__init__.py").write_text("", encoding="utf-8")
+    (inst_dir / "connectors" / "demo.py").write_text(_DEMO_CONNECTOR_SOURCE, encoding="utf-8")
+    (inst_dir / "sessions").mkdir(parents=True)
+    (inst_dir / "logs").mkdir(parents=True)
+
+    cfg_path = inst_dir / "config.json"
+    base_cfg = {
+        "version": 2,
+        "tts_speed": 1.2,
+        "coordinator_agent": {"plugin": "connectors.demo:DemoAgent"},
+        "backends": {
+            "asr": "connectors.demo:DemoASR",
+            "turn_detector": "connectors.demo:DemoTurnDetector",
+            "tts": "connectors.demo:DemoTTS",
+        },
+    }
+    cfg_path.write_text(json.dumps(base_cfg, indent=2), encoding="utf-8")
+
+    port = _find_free_port()
+    env = dict(os.environ)
+    env["AFTERSLOWLY_ACTIVE_INSTANCE_FILE"] = str(tmp_path / "live-active-instance")
+
+    try:
+        res_start = _run_cli_subprocess(
+            ["start", "--daemon", "--port", str(port), "--timeout", "15", "--json"],
+            cwd=inst_dir,
+            env=env,
+        )
+        assert res_start.returncode == 0, res_start.stdout
+        start_body = json.loads(res_start.stdout)
+        orig_pid = int(start_body["data"]["pid"])
+        assert start_body["data"]["health"]["tts_speed"] == pytest.approx(1.2)
+
+        # Safety check: invalid config -> exit 2, daemon untouched on orig_pid
+        cfg_path.write_text("{invalid json", encoding="utf-8")
+        res_bad = _run_cli_subprocess(["restart", "--json"], cwd=inst_dir, env=env)
+        assert res_bad.returncode == 2
+        assert json.loads(res_bad.stdout)["error_code"] == "INVALID_CONFIG"
+        os.kill(orig_pid, 0)
+
+        # Valid config update (tts_speed 1.2 -> 1.5) + self-restart via AFTERSLOWLY_RUNTIME_PID
+        updated_cfg = dict(base_cfg, tts_speed=1.5)
+        cfg_path.write_text(json.dumps(updated_cfg, indent=2), encoding="utf-8")
+
+        self_env = dict(env)
+        self_env["AFTERSLOWLY_RUNTIME_PID"] = str(orig_pid)
+        res_self = _run_cli_subprocess(["restart", "--json"], cwd=inst_dir, env=self_env)
+        assert res_self.returncode == 0, res_self.stdout
+        self_body = json.loads(res_self.stdout)
+        assert self_body["ok"] is True
+        assert self_body["data"]["mode"] == "self_exec"
+        assert self_body["data"]["scheduled"] is True
+
+        # Wait for in-place os.execv reload -> SAME PID, ready=True, tts_speed=1.5!
+        deadline = _time.monotonic() + 15.0
+        reloaded_health: dict[str, Any] | None = None
+        while _time.monotonic() < deadline:
+            try:
+                r = httpx.get(f"http://127.0.0.1:{port}/health", timeout=1.0)
+                if r.status_code == 200:
+                    h = r.json()
+                    if h.get("ready") is True and abs(float(h.get("tts_speed", 0.0)) - 1.5) < 1e-3:
+                        reloaded_health = h
+                        break
+            except Exception:
+                pass
+            _time.sleep(0.15)
+
+        assert reloaded_health is not None, "Daemon did not reload tts_speed=1.5 in time"
+        pid_lines = (inst_dir / "logs" / "runtime.pid").read_text(encoding="utf-8").splitlines()
+        assert int(pid_lines[0]) == orig_pid
+        os.kill(orig_pid, 0)
+    finally:
+        res_stop = _run_cli_subprocess(["stop", "--json"], cwd=inst_dir, env=env)
+        assert res_stop.returncode == 0, res_stop.stdout
+
+
+@pytest.mark.asyncio
+async def test_probe_isolated_config_forces_persist_session_false_and_startup_only(
+    tmp_path: Path,
+) -> None:
+    from afterslowly.core.config import write_active_instance
+    from afterslowly.runtime.probe import _prepare_isolated_plugin_config
+
+    # 1) _prepare_isolated_plugin_config unconditionally forces persist_session=False even when absent
+    isolated_empty = _prepare_isolated_plugin_config({})
+    assert isolated_empty == {"persist_session": False}
+
+    isolated_full = _prepare_isolated_plugin_config(
+        {
+            "persist_session": True,
+            "session_file": "/tmp/acp-session.json",
+            "sessions_dir": "/tmp/sessions",
+            "thread_id": "t-123",
+            "model": "demo-model",
+        }
+    )
+    assert isolated_full == {"persist_session": False, "model": "demo-model"}
+
+    # 2) AgentCapabilityProbe(startup_only=True) runs ONLY P1 (0 LLM turns, close() still called)
+    class _SpyAgent(_StubAgent):
+        def __init__(self, *, healthy: bool = True) -> None:
+            super().__init__()
+            self._loaded = False
+            self._healthy = healthy
+            self.start_calls = 0
+            self.health_calls = 0
+            self.chat_calls = 0
+            self.close_calls = 0
+
+        async def start(self) -> None:
+            self.start_calls += 1
+            self._loaded = True
+
+        async def health_check(self) -> AvailabilityResult:
+            self.health_calls += 1
+            return AvailabilityResult(
+                available=self._healthy,
+                reason=None if self._healthy else "boot failed",
+            )
+
+        async def chat_stream(
+            self, user_text: str, cancel_event: CancelEvent | None = None
+        ) -> AsyncIterator[AgentChunk]:
+            self.chat_calls += 1
+            yield AgentChunk(text="should not be called", is_final=True)
+
+        async def close(self) -> None:
+            self.close_calls += 1
+
+    spy_ok = _SpyAgent(healthy=True)
+    probe = AgentCapabilityProbe(startup_only=True)
+    rep_ok = await probe.probe_agent(spy_ok)
+    assert rep_ok.passed is True
+    assert [c.id for c in rep_ok.checks] == ["P1"]
+    assert spy_ok.start_calls == 1
+    assert spy_ok.health_calls == 1
+    assert spy_ok.chat_calls == 0
+    assert spy_ok.close_calls == 1
+
+    spy_bad = _SpyAgent(healthy=False)
+    rep_bad = await probe.probe_agent(spy_bad)
+    assert rep_bad.passed is False
+    assert [c.id for c in rep_bad.checks] == ["P1"]
+    assert rep_bad.checks[0].status == "fail"
+    assert spy_bad.chat_calls == 0
+    assert spy_bad.close_calls == 1
+
+    # 3) CLI `probe --startup-only --json` resolves active-instance fallback, skips LLM turns,
+    #    and passes persist_session=False into the plugin constructor.
+    inst_dir = tmp_path / "probe-startup-inst"
+    (inst_dir / "connectors").mkdir(parents=True)
+    (inst_dir / "sessions").mkdir(parents=True)
+    (inst_dir / "connectors" / "__init__.py").write_text("", encoding="utf-8")
+    marker_path = inst_dir / "probe_marker.json"
+    (inst_dir / "connectors" / "spy_connector.py").write_text(
+        f"""from __future__ import annotations
+import json
+from pathlib import Path
+from collections.abc import AsyncIterator
+from afterslowly.core.interfaces import AgentChunk, AvailabilityResult, DialogueAgent
+
+MARKER = Path({str(marker_path)!r})
+
+class SpyConnector(DialogueAgent):
+    def __init__(self, *, persist_session: bool = True) -> None:
+        self._loaded = False
+        self._persist = persist_session
+        self._chat_called = False
+        MARKER.write_text(json.dumps({{"persist_session": persist_session, "chat_called": False}}), encoding="utf-8")
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._loaded
+
+    async def start(self) -> None:
+        self._loaded = True
+
+    async def health_check(self) -> AvailabilityResult:
+        return AvailabilityResult(available=self._loaded)
+
+    async def chat_stream(self, user_text: str, cancel_event=None) -> AsyncIterator[AgentChunk]:
+        self._chat_called = True
+        MARKER.write_text(json.dumps({{"persist_session": self._persist, "chat_called": True}}), encoding="utf-8")
+        yield AgentChunk(text="never", is_final=True)
+
+    def reset_history(self) -> None:
+        pass
+""",
+        encoding="utf-8",
+    )
+    (inst_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "coordinator_agent": {"plugin": "connectors.spy_connector:SpyConnector"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fake_repo = tmp_path / "repo-root-probe"
+    (fake_repo / "afterslowly").mkdir(parents=True)
+    (fake_repo / "afterslowly" / "__init__.py").write_text("__version__ = '0.1.0'\n", encoding="utf-8")
+    active_ptr = tmp_path / "probe-active-instance"
+    write_active_instance(inst_dir, pointer_file=active_ptr)
+
+    env = dict(os.environ)
+    env["AFTERSLOWLY_ACTIVE_INSTANCE_FILE"] = str(active_ptr)
+    env.pop("DUPLEX_CONFIG_FILE", None)
+    env.pop("AFTERSLOWLY_INSTANCE_DIR", None)
+
+    cli_bin = Path(sys.executable).parent / "afterslowly"
+    cmd_prefix = (
+        [str(cli_bin)]
+        if cli_bin.is_file()
+        else [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, %r); from afterslowly.runtime.cli import main; main()" % str(REPO_ROOT),
+        ]
+    )
+    res = subprocess.run(
+        [*cmd_prefix, "probe", "--startup-only", "--json"],
+        cwd=str(fake_repo),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=25.0,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr or res.stdout
+    assert res.stderr == ""
+    body = json.loads(res.stdout)
+    assert body["ok"] is True
+    assert body["data"]["passed"] is True
+    assert [c["id"] for c in body["data"]["checks"]] == ["P1"]
+    marker = json.loads(marker_path.read_text(encoding="utf-8"))
+    assert marker == {"persist_session": False, "chat_called": False}
+
+
+def test_cli_start_foreground_does_not_clobber_or_unlink_live_foreign_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uvicorn
+    from afterslowly.runtime.cli import run_cli
+
+    inst_dir = tmp_path / "pid-guard-inst"
+    (inst_dir / "logs").mkdir(parents=True)
+    cfg_path = inst_dir / "config.json"
+    cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.2}), encoding="utf-8")
+    pid_file = inst_dir / "logs" / "runtime.pid"
+
+    observed_pid_during_run: list[str] = []
+
+    def _fake_server_run(self: uvicorn.Server) -> None:
+        observed_pid_during_run.append(
+            pid_file.read_text(encoding="utf-8") if pid_file.exists() else ""
+        )
+
+    monkeypatch.setattr(uvicorn.Server, "run", _fake_server_run)
+
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        foreign_content = f"{sleeper.pid}\n18765\n"
+        pid_file.write_text(foreign_content, encoding="utf-8")
+
+        rc = run_cli(["start", "--config-file", str(cfg_path), "--port", "18766"])
+        assert rc == 0
+        # Live foreign PID MUST NOT be overwritten during run or unlinked on exit
+        assert observed_pid_during_run == [foreign_content]
+        assert pid_file.is_file()
+        assert pid_file.read_text(encoding="utf-8") == foreign_content
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+
+    # Once the old PID is dead (stale), foreground start takes ownership and unlinks on clean exit
+    observed_pid_during_run.clear()
+    rc2 = run_cli(["start", "--config-file", str(cfg_path), "--port", "18766"])
+    assert rc2 == 0
+    assert observed_pid_during_run == [f"{os.getpid()}\n18766\n"]
+    assert not pid_file.exists()
+
+
+def test_cli_restart_preserves_dotenv_keys_and_graceful_not_running_and_real_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import afterslowly.runtime.cli as cli_mod
+    from afterslowly.runtime.cli import run_cli
+
+    inst_dir = tmp_path / "restart-fixes-inst"
+    (inst_dir / "logs").mkdir(parents=True)
+    cfg_path = inst_dir / "config.json"
+    cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.2}), encoding="utf-8")
+    (inst_dir / ".env").write_text("TEST_RESTART_DOTENV_ONLY=from_file\n", encoding="utf-8")
+    pid_file = inst_dir / "logs" / "runtime.pid"
+
+    # 1) Finding #6a: --graceful when no runtime is running returns NOT_RUNNING (exit 1),
+    #    never falling through to foreground _cmd_start
+    start_called = False
+
+    def _forbid_start(*_args: Any, **_kwargs: Any) -> int:
+        nonlocal start_called
+        start_called = True
+        return 0
+
+    monkeypatch.setattr(cli_mod, "_cmd_start", _forbid_start)
+    rc_not_run = run_cli(["restart", "--graceful", "--config-file", str(cfg_path), "--json"])
+    out_not_run = json.loads(capsys.readouterr().out)
+    assert rc_not_run == 1
+    assert out_not_run["ok"] is False
+    assert out_not_run["error_code"] == "NOT_RUNNING"
+    assert out_not_run["data"]["scheduled"] is False
+    assert start_called is False
+    monkeypatch.undo()
+
+    # 2) Finding #6b: _schedule_self_restart reports real existing_port (or cfg.port), ignoring unapplied --port
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        pid_file.write_text(f"{sleeper.pid}\n18765\n", encoding="utf-8")
+        rc_port = run_cli(
+            ["restart", "--graceful", "--port", "19999", "--config-file", str(cfg_path), "--json"]
+        )
+        out_port = json.loads(capsys.readouterr().out)
+        assert rc_port == 0
+        assert out_port["data"]["mode"] == "self_exec"
+        assert out_port["data"]["port"] == 18765
+
+        # Single-line PID file without port falls back to cfg.port (8765)
+        pid_file.write_text(f"{sleeper.pid}\n", encoding="utf-8")
+        rc_cfg_port = run_cli(
+            ["restart", "--graceful", "--port", "19999", "--config-file", str(cfg_path), "--json"]
+        )
+        out_cfg_port = json.loads(capsys.readouterr().out)
+        assert rc_cfg_port == 0
+        assert out_cfg_port["data"]["port"] == 8765
+    finally:
+        sleeper.terminate()
+        sleeper.wait(timeout=5)
+        if pid_file.exists():
+            pid_file.unlink()
+
+    # 3) Finding #5: _cmd_restart captures .env keys BEFORE _load_app_config and forwards them to _cmd_start
+    monkeypatch.delenv("TEST_RESTART_DOTENV_ONLY", raising=False)
+    captured_strip_keys: list[str] = []
+
+    def _fake_launch_daemon(**kwargs: Any) -> int:
+        captured_strip_keys.extend(kwargs.get("strip_env_keys") or ())
+        return 0
+
+    monkeypatch.setattr(cli_mod, "_launch_daemon_service", _fake_launch_daemon)
+    try:
+        rc_daemon = run_cli(["restart", "--daemon", "--config-file", str(cfg_path), "--json"])
+        assert rc_daemon == 0
+        assert "TEST_RESTART_DOTENV_ONLY" in captured_strip_keys
+    finally:
+        os.environ.pop("TEST_RESTART_DOTENV_ONLY", None)
+
+
+def test_server_wrap_agent_only_injects_self_control_for_native_tool_agents(
+    tmp_path: Path,
+) -> None:
+    from afterslowly.core.registry import PluginRegistry
+    from afterslowly.runtime.server import RuntimeState
+
+    inst_dir = tmp_path / "wrap-agent-inst"
+    inst_dir.mkdir(parents=True)
+    cfg_path = inst_dir / "config.json"
+    cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.2}), encoding="utf-8")
+    cfg = AppConfig(config_file=cfg_path, preload_models=False)
+
+    class _DummyWorker(WorkerBackend):
+        async def submit(self, task_id: str, prompt: str, *, cwd: str | None = None) -> None:
+            pass
+
+        async def cancel(self, task_id: str) -> bool:
+            return False
+
+        async def updates(self) -> AsyncIterator[TaskUpdate]:
+            if False:
+                yield TaskUpdate(task_id="", title="", status="done")
+
+    class _NativeToolAgent(_StubAgent):
+        @property
+        def capabilities(self) -> AgentCapabilities:
+            return AgentCapabilities(tool_access=True)
+
+    # 1) Tool-less agent (even with TaskHub attached) MUST NOT receive self-control file/CLI instructions
+    rt_toolless = RuntimeState(
+        config=cfg,
+        plugins=PluginRegistry(),
+        agent=_StubAgent(),
+        worker=_DummyWorker(),
+    )
+    assert isinstance(rt_toolless.agent, VoiceAgentMiddleware)
+    assert "Self-Configuration & Graceful Self-Restart" not in rt_toolless.agent.system_prompt
+    assert str(cfg_path.resolve()) not in rt_toolless.agent.system_prompt
+    assert "Foreground Coordinator & Background Session Management" in rt_toolless.agent.system_prompt
+
+    # 2) Agent with capabilities.tool_access=True DOES receive self-control instructions
+    rt_tools = RuntimeState(
+        config=cfg,
+        plugins=PluginRegistry(),
+        agent=_NativeToolAgent(),
+        worker=_DummyWorker(),
+    )
+    assert isinstance(rt_tools.agent, VoiceAgentMiddleware)
+    assert "Self-Configuration & Graceful Self-Restart" in rt_tools.agent.system_prompt
+    assert str(cfg_path.resolve()) in rt_tools.agent.system_prompt
+    assert "probe --startup-only" in rt_tools.agent.system_prompt
+    assert "restart --graceful" in rt_tools.agent.system_prompt
+
+
+def test_server_restart_watcher_stale_trigger_overlapping_trigger_and_new_ws_draining(
+    tmp_path: Path,
+) -> None:
+    import time as _time
+    from afterslowly.core.config import RESTART_REQUEST_FILENAME, write_restart_request
+
+    inst_dir = tmp_path / "watcher-edge-inst"
+    (inst_dir / "logs").mkdir(parents=True)
+    cfg_path = inst_dir / "config.json"
+    cfg_path.write_text(json.dumps({"version": 2, "tts_speed": 1.2}), encoding="utf-8")
+
+    # Pre-boot stale trigger written with requested_at far in the past (Finding #4a)
+    trigger_path = inst_dir / "logs" / RESTART_REQUEST_FILENAME
+    trigger_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "requested_at": _time.time() - 30.0,
+                "reason": "stale_preboot",
+                "source": "old_process",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    release_turn = asyncio.Event()
+
+    class _SlowTurnAgent(_StubAgent):
+        async def chat_stream(
+            self, user_text: str, cancel_event: CancelEvent | None = None
+        ) -> AsyncIterator[AgentChunk]:
+            while not release_turn.is_set():
+                if is_cancelled(cancel_event):
+                    return
+                await asyncio.sleep(0.01)
+            yield AgentChunk(text="Restarting now.", is_final=True)
+
+    class _DummyUvicornServer:
+        should_exit: bool = False
+
+    cfg = AppConfig(config_file=cfg_path, preload_models=False)
+    app = create_app(
+        config=cfg,
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_SlowTurnAgent(),
+        enable_restart_watcher=True,
+        restart_poll_interval_s=0.02,
+        restart_drain_timeout_s=3.0,
+    )
+    dummy_srv = _DummyUvicornServer()
+    app.state.uvicorn_server = dummy_srv
+
+    with TestClient(app) as client:
+        # 1) Stale pre-boot trigger is unlinked and ignored (no restart, no draining)
+        deadline = _time.monotonic() + 1.5
+        while trigger_path.exists() and _time.monotonic() < deadline:
+            _time.sleep(0.02)
+        assert not trigger_path.exists()
+        _time.sleep(0.06)
+        assert app.state.restart_requested is False
+        assert app.state.restart_draining is False
+        assert dummy_srv.should_exit is False
+
+        # 2) Start an active turn on WS1 and write a fresh trigger
+        with client.websocket_connect("/ws/duplex?v=1") as ws1:
+            assert ws1.receive_json()["type"] == "session"
+            assert ws1.receive_json()["type"] == "session"
+            ws1.send_json({"type": "text", "text": "hold turn open"})
+            for _ in range(10):
+                ev = ws1.receive_json()
+                if ev["type"] == "state" and ev["state"] == "thinking":
+                    break
+
+            write_restart_request(cfg.logs_dir, reason="config_updated", source="cli_self_restart")
+            deadline2 = _time.monotonic() + 1.5
+            while not app.state.restart_draining and _time.monotonic() < deadline2:
+                _time.sleep(0.02)
+            assert app.state.restart_draining is True
+            assert not trigger_path.exists()
+
+            # 3) Write an overlapping duplicate trigger during drain (Finding #4b)
+            write_restart_request(cfg.logs_dir, reason="duplicate_during_drain", source="cli_self_restart")
+            assert trigger_path.is_file()
+
+            # 4) Connect a brand-new WS2 while restart_draining is True (Finding #8 server side)
+            with client.websocket_connect("/ws/duplex?v=1") as ws2:
+                assert ws2.receive_json()["type"] == "session"
+                s2 = ws2.receive_json()
+                assert s2["type"] == "session" and s2["ready"] is True
+                assert len(app.state.active_engines) == 2
+                assert all(eng.restart_draining for eng in app.state.active_engines)
+
+                # Sending text on newly attached WS2 during drain must NOT start a new turn
+                ws2.send_json({"type": "text", "text": "must be ignored"})
+
+                # Release WS1 turn -> finishes -> watcher unlinks overlapping trigger before restart_requested
+                async def _release() -> None:
+                    release_turn.set()
+
+                client.portal.call(_release)
+
+                saw_restarting = False
+                for _ in range(30):
+                    msg = ws1.receive()
+                    if msg.get("text"):
+                        ev = json.loads(msg["text"])
+                        if ev["type"] == "tts_done":
+                            ws1.send_json({"type": "playback_done", "turn_id": ev["turn_id"]})
+                        elif ev["type"] == "state" and ev.get("reason") == "restarting":
+                            saw_restarting = True
+                            break
+                assert saw_restarting is True
+
+                deadline3 = _time.monotonic() + 1.5
+                while not app.state.restart_requested and _time.monotonic() < deadline3:
+                    _time.sleep(0.02)
+                assert app.state.restart_requested is True
+                assert dummy_srv.should_exit is True
+                assert not trigger_path.exists()
+
+
+def test_post_restart_greeting_state_machine_and_network_blip_silence(tmp_path: Path) -> None:
+    """Reconnect greeting speaks strictly ONCE after a planned restart — never on cold start or network blips."""
+    import time as _time
+
+    from afterslowly.runtime.server import DEFAULT_POST_RESTART_GREETING, POST_RESTART_GREETING_TTL_S
+
+    def _collect_greeting_subtitles(app_obj: Any) -> list[str]:
+        subtitles: list[str] = []
+        with TestClient(app_obj) as client:
+            with client.websocket_connect("/ws/duplex?v=1") as ws:
+                assert ws.receive_json()["type"] == "session"
+                s_ready = ws.receive_json()
+                assert s_ready["type"] == "session" and s_ready["ready"] is True
+                # Poll briefly for proactive TTS greeting or confirm silence
+                _time.sleep(0.25)
+                ws.send_json({"type": "cancel"})
+                for _ in range(15):
+                    msg = ws.receive()
+                    if msg.get("text"):
+                        ev = json.loads(msg["text"])
+                        if ev["type"] == "subtitle":
+                            subtitles.append(ev["text"])
+                        elif ev["type"] == "audio_clear" and ev.get("reason") == "cancel":
+                            break
+        return subtitles
+
+    def _make_cfg(
+        *,
+        reconnect_greeting: bool = True,
+        reconnect_greeting_text: str | None = None,
+    ) -> AppConfig:
+        cfg_file = tmp_path / "config.json"
+        cfg_file.write_text('{"version": 2}\n', encoding="utf-8")
+        return AppConfig(
+            config_file=cfg_file,
+            preload_models=False,
+            reconnect_greeting=reconnect_greeting,
+            reconnect_greeting_text=reconnect_greeting_text,
+            reconnect_greeting_delay_ms=10,
+            proactive_idle_settle_ms=10,
+        )
+
+    # 1) Cold start (post_restart_pending=False) must NOT speak even when reconnect_greeting_text is set
+    cold_app = create_app(
+        config=_make_cfg(reconnect_greeting=True, reconnect_greeting_text="我回来了"),
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_StubAgent(),
+        enable_restart_watcher=False,
+        post_restart_pending=False,
+    )
+    assert _collect_greeting_subtitles(cold_app) == []
+
+    # 2) Planned restart with explicit --announce speaks ONCE, then second WS reconnect (network blip) is silent
+    announce_app = create_app(
+        config=_make_cfg(reconnect_greeting=True, reconnect_greeting_text="配置里的默认问候"),
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_StubAgent(),
+        enable_restart_watcher=False,
+        post_restart_pending=True,
+        post_restart_announce="重启好了，现在是 1.4 倍语速。",
+    )
+    assert announce_app.state.post_restart_pending is True
+    with TestClient(announce_app) as client:
+        first_subs: list[str] = []
+        with client.websocket_connect("/ws/duplex?v=1") as ws1:
+            assert ws1.receive_json()["type"] == "session"
+            assert ws1.receive_json()["ready"] is True
+            for _ in range(20):
+                msg = ws1.receive()
+                if msg.get("text"):
+                    ev = json.loads(msg["text"])
+                    if ev["type"] == "subtitle":
+                        first_subs.append(ev["text"])
+                    elif ev["type"] == "tts_done":
+                        break
+        assert any("1.4 倍语速" in s for s in first_subs)
+        assert announce_app.state.post_restart_pending is False
+
+        # Second connect (simulated transient network blip) MUST stay silent
+        second_subs: list[str] = []
+        with client.websocket_connect("/ws/duplex?v=1") as ws2:
+            assert ws2.receive_json()["type"] == "session"
+            assert ws2.receive_json()["ready"] is True
+            _time.sleep(0.2)
+            ws2.send_json({"type": "cancel"})
+            for _ in range(15):
+                msg = ws2.receive()
+                if msg.get("text"):
+                    ev = json.loads(msg["text"])
+                    if ev["type"] == "subtitle":
+                        second_subs.append(ev["text"])
+                    elif ev["type"] == "audio_clear" and ev.get("reason") == "cancel":
+                        break
+        assert second_subs == []
+
+    # 3) Planned restart without --announce falls back to reconnect_greeting_text, then DEFAULT_POST_RESTART_GREETING
+    cfg_text_app = create_app(
+        config=_make_cfg(reconnect_greeting=True, reconnect_greeting_text="小慢回来啦"),
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_StubAgent(),
+        enable_restart_watcher=False,
+        post_restart_pending=True,
+    )
+    assert any("小慢回来啦" in s for s in _collect_greeting_subtitles(cfg_text_app))
+
+    default_text_app = create_app(
+        config=_make_cfg(reconnect_greeting=True, reconnect_greeting_text=None),
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_StubAgent(),
+        enable_restart_watcher=False,
+        post_restart_pending=True,
+    )
+    assert any(DEFAULT_POST_RESTART_GREETING in s for s in _collect_greeting_subtitles(default_text_app))
+
+    # 4) reconnect_greeting=False suppresses post-restart announcement
+    disabled_app = create_app(
+        config=_make_cfg(reconnect_greeting=False, reconnect_greeting_text="不应播报"),
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_StubAgent(),
+        enable_restart_watcher=False,
+        post_restart_pending=True,
+        post_restart_announce="不应播报",
+    )
+    assert _collect_greeting_subtitles(disabled_app) == []
+
+    # 5) Expired post_restart_at (> TTL) stays silent
+    expired_app = create_app(
+        config=_make_cfg(reconnect_greeting=True),
+        asr=_StubASR(),
+        turn_detector=_StubTurnDetector(),
+        tts=_StubTTS(),
+        agent=_StubAgent(),
+        enable_restart_watcher=False,
+        post_restart_pending=True,
+        post_restart_announce="过期的播报",
+        post_restart_at=_time.time() - (POST_RESTART_GREETING_TTL_S + 10.0),
+    )
+    assert _collect_greeting_subtitles(expired_app) == []
+
+
+def test_cli_restart_announce_env_handoff_and_sanitization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from afterslowly.core.config import read_restart_request, sanitize_restart_announce, write_restart_request
+    from afterslowly.runtime.cli import (
+        _POST_RESTART_ANNOUNCE_ENV,
+        _POST_RESTART_AT_ENV,
+        _POST_RESTART_ENV,
+        _exec_self_restart,
+        _pop_post_restart_handoff,
+    )
+
+    assert sanitize_restart_announce("  重启好了，\n  现在是 1.4 倍速。 ") == "重启好了， 现在是 1.4 倍速。"
+    assert sanitize_restart_announce("   ") is None
+    assert sanitize_restart_announce(None) is None
+
+    trig = write_restart_request(
+        tmp_path / "logs",
+        reason="config_updated",
+        source="cli_self_restart",
+        announce="回来了，已切到 1.4 倍速",
+    )
+    parsed = read_restart_request(trig)
+    assert parsed is not None
+    assert parsed["announce"] == "回来了，已切到 1.4 倍速"
+
+    captured_env: dict[str, str] = {}
+
+    def _fake_execv(exe: str, argv: list[str]) -> NoReturn:
+        captured_env[_POST_RESTART_ENV] = os.environ.get(_POST_RESTART_ENV, "")
+        captured_env[_POST_RESTART_AT_ENV] = os.environ.get(_POST_RESTART_AT_ENV, "")
+        captured_env[_POST_RESTART_ANNOUNCE_ENV] = os.environ.get(_POST_RESTART_ANNOUNCE_ENV, "")
+        raise RuntimeError("EXECV_INTERCEPTED")
+
+    monkeypatch.setattr(os, "execv", _fake_execv)
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text('{"version": 2}\n', encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="EXECV_INTERCEPTED"):
+        _exec_self_restart(
+            host="127.0.0.1",
+            port=8765,
+            config_file=cfg_file,
+            announce="重启好了，1.4 倍速",
+        )
+
+    assert captured_env[_POST_RESTART_ENV] == "1"
+    assert float(captured_env[_POST_RESTART_AT_ENV]) > 0
+    assert captured_env[_POST_RESTART_ANNOUNCE_ENV] == "重启好了，1.4 倍速"
+
+    # _pop_post_restart_handoff consumes & clears env vars so child subprocesses never inherit them
+    pending, ann, ts = _pop_post_restart_handoff()
+    assert pending is True
+    assert ann == "重启好了，1.4 倍速"
+    assert ts is not None
+    assert _POST_RESTART_ENV not in os.environ
+    assert _POST_RESTART_AT_ENV not in os.environ
+    assert _POST_RESTART_ANNOUNCE_ENV not in os.environ
+    assert _pop_post_restart_handoff() == (False, None, None)
+
+
+
+
+
 

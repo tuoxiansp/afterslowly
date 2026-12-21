@@ -45,6 +45,10 @@ from afterslowly.runtime import (
     build_voice_system_prompt,
     format_interruption_prefix,
 )
+from afterslowly.runtime.middleware import (
+    build_self_control_prompt,
+    resolve_cli_invocation,
+)
 from afterslowly.runtime.connectors.openai_compat import (
     OpenAICompatibleAgent,
     OpenAICompatibleAuthError,
@@ -684,6 +688,21 @@ async def test_task_hub_immediate_worker_updates_inside_submit_are_not_clobbered
     ]
     assert m3["status"] == "done"
     assert hub.get_task(tid3).summary == "Proceeded and done."  # type: ignore[union-attr]
+
+    # Case 4: task_message can reuse a completed (`done`) session to preserve context,
+    #         while cancelled sessions are rejected cleanly.
+    m_reuse = await hub.task_message(tid3, "Follow-up on the same task.")
+    assert m_reuse["ok"] is True
+    assert m_reuse["task_id"] == tid3
+    await _wait_until(lambda: hub.get_task(tid3).status == "done")  # type: ignore[union-attr]
+
+    r_cancel = await hub.delegate_task("stay_running", title="Cancelled Session")
+    tid_cancel = r_cancel["task_id"]
+    cancel_res = await hub.task_cancel(tid_cancel)
+    assert cancel_res["ok"] is True
+    m_cancelled = await hub.task_message(tid_cancel, "Try messaging cancelled.")
+    assert m_cancelled["ok"] is False
+    assert m_cancelled["error"] == "task_cancelled"
 
     await hub.stop(close_worker=True)
 
@@ -2594,3 +2613,392 @@ async def test_duplex_engine_turn_cancel_has_zero_pending_task_leak(tmp_path: Pa
         assert not any("destroyed but it is pending" in str(e.get("message", "")) for e in loop_errors)
     finally:
         loop.set_exception_handler(prev_handler)
+
+
+# ---------------------------------------------------------------------------
+# 8. Self-configuration prompt & DuplexEngine restart draining tests
+# ---------------------------------------------------------------------------
+
+
+def test_middleware_self_control_prompt_and_cli_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shlex
+
+    # 1) Backward compatibility: omitting config_file leaves base prompt clean
+    base_prompt = build_voice_system_prompt()
+    assert "Self-Configuration & Graceful Self-Restart" not in base_prompt
+
+    # 2) resolve_cli_invocation prefers executable next to sys.executable, quotes paths with spaces
+    cli_inv = resolve_cli_invocation()
+    assert "afterslowly" in cli_inv
+
+    fake_bin_dir = tmp_path / "my venv" / "bin"
+    fake_bin_dir.mkdir(parents=True)
+    fake_py = fake_bin_dir / "python"
+    fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_py.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(fake_py))
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    assert resolve_cli_invocation() == f"{shlex.quote(str(fake_py))} -m afterslowly.runtime.cli"
+
+    fake_cli = fake_bin_dir / "afterslowly"
+    fake_cli.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_cli.chmod(0o755)
+    assert resolve_cli_invocation() == shlex.quote(str(fake_cli))
+
+    # 3) build_self_control_prompt & VoiceAgentMiddleware inject quoted paths & fast workflow flags
+    cfg_path = tmp_path / "my inst" / "config.json"
+    cfg_path.parent.mkdir(parents=True)
+    quoted_cli = shlex.quote(str(fake_cli))
+    quoted_cfg = shlex.quote(str(cfg_path.resolve()))
+    section = build_self_control_prompt(cfg_path, cli_command=quoted_cli)
+    assert str(cfg_path.resolve()) in section
+    assert str(cfg_path.parent.resolve()) in section
+    assert f"{quoted_cli} doctor --skip-probe --config-file {quoted_cfg} --json" in section
+    assert f"{quoted_cli} probe --startup-only --config-file {quoted_cfg} --json" in section
+    assert f"{quoted_cli} restart --graceful --config-file {quoted_cfg} --announce" in section
+    assert "--json" in section
+    assert "revert" in section.lower()
+    assert ".env" in section
+
+    inner = FakeDialogueAgent(injection_mode="native")
+    mw = VoiceAgentMiddleware(
+        inner,
+        system_prompt_append="Speak concisely.",
+        worker_enabled=True,
+        config_file=cfg_path,
+        cli_command=quoted_cli,
+    )
+    assert inner.received_system_prompt is not None
+    assert "5. Foreground Coordinator & Background Session Management" in inner.received_system_prompt
+    assert "Actively reuse background sessions" in inner.received_system_prompt
+    assert "6. Self-Configuration & Graceful Self-Restart" in inner.received_system_prompt
+    assert quoted_cfg in inner.received_system_prompt
+    assert "restart --graceful" in inner.received_system_prompt
+    assert "Speak concisely." in inner.received_system_prompt
+
+
+@pytest.mark.asyncio
+async def test_duplex_engine_is_turn_active_during_tool_wait_and_restart_drain(
+    tmp_path: Path,
+) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    tool_release = asyncio.Event()
+    ack_sent = asyncio.Event()
+
+    class _PreToolAckAgent(FakeDialogueAgent):
+        async def chat_stream(
+            self, user_text: str, cancel_event: CancelEvent | None = None
+        ) -> AsyncIterator[AgentChunk]:
+            yield AgentChunk(text="Applying your change now. ", is_final=False)
+            ack_sent.set()
+            await tool_release.wait()
+            yield AgentChunk(text="Restarting in a moment.", is_final=True)
+
+    class _ImmediateTTS(FakeTTSBackend):
+        async def synthesize_stream(
+            self,
+            text_input: TextStreamInput,
+            cancel_event: CancelEvent | None = None,
+            *,
+            voice: str | None = None,
+            language: str | None = None,
+            speed: float | None = None,
+        ) -> AsyncIterator[TTSChunk]:
+            assert hasattr(text_input, "__aiter__")
+            idx = 0
+            async for clause in text_input:  # type: ignore[union-attr]
+                idx += 1
+                if is_cancelled(cancel_event):
+                    return
+                yield TTSChunk(
+                    samples=np.full(12000, 0.1, dtype=np.float32),  # 500ms @ 24kHz
+                    sample_rate=self.sample_rate,
+                    is_final=False,
+                    text_segment=str(clause),
+                    clause_index=idx,
+                    is_clause_start=True,
+                    is_clause_end=True,
+                )
+
+    jev = ScriptedJevBackend([JevDecision(0.0, 0.0, 0.95)])
+    engine = DuplexEngine(
+        asr=FakeASRBackend(),
+        jev=jev,
+        tts=_ImmediateTTS(),
+        agent=VoiceAgentMiddleware(_PreToolAckAgent()),
+        config=_make_config(tmp_path),
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+    assert engine.is_turn_active is False
+
+    turn_id = await engine.inject_text("switch model and restart")
+    await asyncio.wait_for(ack_sent.wait(), timeout=1.0)
+    await _wait_until(lambda: engine.state == DuplexState.SPEAKING)
+    assert engine.is_turn_active is True
+
+    # Simulate client finishing pre-tool ack playback WHILE chat_stream() is still blocked in tool
+    await engine.notify_playback_done(turn_id)
+    assert engine.is_turn_active is True
+
+    # Trigger restart drain while tool + final reply are still running
+    engine.begin_restart_drain()
+    assert engine.restart_draining is True
+    assert engine.is_turn_active is True
+
+    # Let tool complete and final confirmation sentence stream
+    tool_release.set()
+    await _wait_until(lambda: any(e["type"] == "tts_done" for e in events))
+    # Still waiting on playback tail window -> is_turn_active MUST remain True!
+    assert engine.is_turn_active is True
+
+    # Client completes playback of final confirmation -> engine settles to IDLE & inactive
+    await engine.notify_playback_done(turn_id)
+    assert engine.state == DuplexState.IDLE
+    assert engine.is_turn_active is False
+
+    # While draining in IDLE, incoming speech MUST NOT trigger IDLE -> LISTENING
+    await engine.ingest_pcm_float32(_tagged_frame(0.08))
+    await engine.drain_audio_queue()
+    assert engine.state == DuplexState.IDLE
+    assert engine.is_turn_active is False
+
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_duplex_engine_sliding_playhead_survives_long_tool_pause(tmp_path: Path) -> None:
+    events: list[dict[str, Any]] = []
+
+    async def on_event(ev: dict[str, Any]) -> None:
+        events.append(ev)
+
+    async def on_audio(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    class _AckPauseClosingAgent(FakeDialogueAgent):
+        async def chat_stream(
+            self, user_text: str, cancel_event: CancelEvent | None = None
+        ) -> AsyncIterator[AgentChunk]:
+            yield AgentChunk(text="Checking now. ", is_final=False)
+            # Pause longer than total_audio_ms (200ms + 300ms = 500ms)
+            await asyncio.sleep(0.65)
+            yield AgentChunk(text="Done, restarting now.", is_final=True)
+
+    class _SizedTTS(FakeTTSBackend):
+        async def synthesize_stream(
+            self,
+            text_input: TextStreamInput,
+            cancel_event: CancelEvent | None = None,
+            *,
+            voice: str | None = None,
+            language: str | None = None,
+            speed: float | None = None,
+        ) -> AsyncIterator[TTSChunk]:
+            assert hasattr(text_input, "__aiter__")
+            idx = 0
+            async for clause in text_input:  # type: ignore[union-attr]
+                idx += 1
+                if is_cancelled(cancel_event):
+                    return
+                n_samples = 4800 if idx == 1 else 7200  # 200ms then 300ms @ 24kHz
+                yield TTSChunk(
+                    samples=np.full(n_samples, 0.1, dtype=np.float32),
+                    sample_rate=self.sample_rate,
+                    is_final=False,
+                    text_segment=str(clause),
+                    clause_index=idx,
+                    is_clause_start=True,
+                    is_clause_end=True,
+                )
+
+    engine = DuplexEngine(
+        asr=FakeASRBackend(),
+        jev=ScriptedJevBackend(),
+        tts=_SizedTTS(),
+        agent=VoiceAgentMiddleware(_AckPauseClosingAgent()),
+        config=_make_config(tmp_path),
+        on_event=on_event,
+        on_audio=on_audio,
+    )
+    await engine.start()
+    turn_id = await engine.inject_text("apply config")
+    await _wait_until(lambda: any(e["type"] == "tts_done" for e in events), timeout_s=3.0)
+
+    # Sliding playhead_end keeps ~300ms remaining after the post-tool clause,
+    # so _playback_wait_task MUST be active instead of dropping straight to IDLE.
+    assert engine.state == DuplexState.SPEAKING
+    assert engine.is_turn_active is True
+    assert engine._playback_wait_task is not None
+    assert not engine._playback_wait_task.done()
+
+    await asyncio.sleep(0.05)
+    assert engine.state == DuplexState.SPEAKING
+    assert engine.is_turn_active is True
+
+    await engine.notify_playback_done(turn_id)
+    assert engine.state == DuplexState.IDLE
+    assert engine.is_turn_active is False
+    await engine.stop()
+
+
+@pytest.mark.asyncio
+async def test_duplex_engine_restart_drain_blocks_inject_text_listening_and_barge_in(
+    tmp_path: Path,
+) -> None:
+    # 1) inject_text is ignored while draining
+    events1: list[dict[str, Any]] = []
+
+    async def on_event1(ev: dict[str, Any]) -> None:
+        events1.append(ev)
+
+    async def on_audio_noop(turn_id: int, seq: int, sample_rate: int, samples: np.ndarray) -> None:
+        pass
+
+    engine1 = DuplexEngine(
+        asr=FakeASRBackend(),
+        jev=ScriptedJevBackend(),
+        tts=FakeTTSBackend(chunks_per_clause=1, chunk_samples=480),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent(replies=[["Should never run."]])),
+        config=_make_config(tmp_path),
+        on_event=on_event1,
+        on_audio=on_audio_noop,
+    )
+    await engine1.start()
+    engine1.begin_restart_drain()
+    tid_before = engine1._turn_id
+    tid_after = await engine1.inject_text("blocked during drain")
+    assert tid_after == tid_before
+    assert engine1.state == DuplexState.IDLE
+    assert engine1.is_turn_active is False
+    assert not any(e["type"] == "transcript" for e in events1)
+    await engine1.stop()
+
+    # 2) LISTENING exits to IDLE(reason="restart_drain") without finalizing to ASR
+    events2: list[dict[str, Any]] = []
+
+    async def on_event2(ev: dict[str, Any]) -> None:
+        events2.append(ev)
+
+    asr2 = _RecordingASRBackend(supports_streaming=False, final_text="must not transcribe")
+    jev2 = ScriptedJevBackend(
+        [
+            JevDecision(0.0, 0.0, 0.92),  # IDLE -> LISTENING
+            JevDecision(0.99, 0.0, 0.01),  # would finalize if not draining
+        ]
+    )
+    engine2 = DuplexEngine(
+        asr=asr2,
+        jev=jev2,
+        tts=FakeTTSBackend(chunks_per_clause=1, chunk_samples=480),
+        agent=VoiceAgentMiddleware(FakeDialogueAgent(replies=[["unused"]])),
+        config=_make_config(tmp_path),
+        on_event=on_event2,
+        on_audio=on_audio_noop,
+    )
+    await engine2.start()
+    await engine2.ingest_pcm_float32(_tagged_frame(0.06))
+    await engine2.drain_audio_queue()
+    assert engine2.state == DuplexState.LISTENING
+
+    engine2.begin_restart_drain()
+    await engine2.ingest_pcm_float32(_tagged_frame(0.0))
+    await engine2.drain_audio_queue()
+    assert engine2.state == DuplexState.IDLE
+    assert engine2._utterance_samples == 0
+    assert asr2.transcribe_calls == []
+    assert asr2.final_reconstructed == []
+    assert any(
+        e["type"] == "state" and e["state"] == "idle" and e.get("reason") == "restart_drain"
+        for e in events2
+    )
+    await engine2.stop()
+
+    # 3) SPEAKING/THINKING ignores barge-in frames while draining so closing speech finishes
+    events3: list[dict[str, Any]] = []
+
+    async def on_event3(ev: dict[str, Any]) -> None:
+        events3.append(ev)
+
+    release_closing = asyncio.Event()
+
+    class _ClosingAgent(FakeDialogueAgent):
+        async def chat_stream(
+            self, user_text: str, cancel_event: CancelEvent | None = None
+        ) -> AsyncIterator[AgentChunk]:
+            yield AgentChunk(text="Restarting now. ", is_final=False)
+            await release_closing.wait()
+            yield AgentChunk(text="Back soon.", is_final=True)
+
+    class _ImmediateStreamingTTS(FakeTTSBackend):
+        async def synthesize_stream(
+            self,
+            text_input: TextStreamInput,
+            cancel_event: CancelEvent | None = None,
+            *,
+            voice: str | None = None,
+            language: str | None = None,
+            speed: float | None = None,
+        ) -> AsyncIterator[TTSChunk]:
+            assert hasattr(text_input, "__aiter__")
+            idx = 0
+            async for clause in text_input:  # type: ignore[union-attr]
+                idx += 1
+                if is_cancelled(cancel_event):
+                    return
+                yield TTSChunk(
+                    samples=np.full(12000, 0.1, dtype=np.float32),
+                    sample_rate=self.sample_rate,
+                    is_final=False,
+                    text_segment=str(clause),
+                    clause_index=idx,
+                    is_clause_start=True,
+                    is_clause_end=True,
+                )
+
+    jev3 = ScriptedJevBackend(
+        [
+            JevDecision(0.0, 0.99, 0.99, is_backchannel=False),
+            JevDecision(0.0, 0.99, 0.99, is_backchannel=False),
+            JevDecision(0.0, 0.99, 0.99, is_backchannel=False),
+        ]
+    )
+    cfg3 = _make_config(tmp_path)
+    cfg3.thresholds.barge_in_grace_ms = 0
+    engine3 = DuplexEngine(
+        asr=FakeASRBackend(),
+        jev=jev3,
+        tts=_ImmediateStreamingTTS(),
+        agent=VoiceAgentMiddleware(_ClosingAgent()),
+        config=cfg3,
+        on_event=on_event3,
+        on_audio=on_audio_noop,
+    )
+    await engine3.start()
+    turn_id = await engine3.inject_text("restart please")
+    await _wait_until(lambda: engine3.state == DuplexState.SPEAKING)
+    engine3.begin_restart_drain()
+
+    for _ in range(3):
+        await engine3.ingest_pcm_float32(_tagged_frame(0.1))
+    await engine3.drain_audio_queue()
+
+    assert engine3.state == DuplexState.SPEAKING
+    assert engine3._consecutive_barge_in_steps == 0
+    assert not any(e["type"] == "audio_clear" for e in events3)
+
+    release_closing.set()
+    await _wait_until(lambda: any(e["type"] == "tts_done" for e in events3))
+    await engine3.notify_playback_done(turn_id)
+    assert engine3.state == DuplexState.IDLE
+    await engine3.stop()

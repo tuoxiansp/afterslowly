@@ -20,11 +20,16 @@ public final class DuplexAppDelegate: NSObject, NSApplicationDelegate {
         let store = CompanionStore()
         let endpoint = store.serverEndpoint
         let session = LiveDuplexSessionController(store: store)
+        let backendManager = BackendProcessManager(endpoint: endpoint, store: store)
+
+        session.onPlannedRestartStarted = { [weak backendManager] in
+            backendManager?.beginExternalRestartGrace(durationSeconds: 30.0)
+        }
 
         self.store = store
         self.endpoint = endpoint
         self.sessionController = session
-        self.backendManager = BackendProcessManager(endpoint: endpoint, store: store)
+        self.backendManager = backendManager
         self.hotkeyManager = GlobalHotkeyManager()
         super.init()
 

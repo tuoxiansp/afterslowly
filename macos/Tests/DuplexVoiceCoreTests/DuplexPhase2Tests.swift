@@ -1884,4 +1884,515 @@ final class DuplexPhase2Tests: XCTestCase {
 
         controller.disconnect()
     }
+
+    // MARK: - 6. Planned Self-Restart UX & External Daemon Restart Request
+
+    @MainActor
+    func testPlannedRestartSuppressesDisconnectNoticeUsesFastReconnectAndAnnouncesReady() async throws {
+        // 1. Verify default fast reconnect delay schedule: 0.35s for attempts 1..8, then exponential backoff
+        let scheduleStore = makeIsolatedStore()
+        let scheduleController = LiveDuplexSessionController(
+            store: scheduleStore,
+            audioEngine: MockAudioEngine(),
+            transportFactory: MockWebSocketFactory(connections: []),
+            pingIntervalSeconds: 0
+        )
+        XCTAssertFalse(scheduleController.isAwaitingPlannedRestart)
+        XCTAssertEqual(scheduleController.reconnectDelaySeconds(forAttempt: 1), 0.75, accuracy: 0.001)
+        XCTAssertEqual(scheduleController.reconnectDelaySeconds(forAttempt: 2), 1.35, accuracy: 0.001)
+
+        scheduleController.handleServerTextMessage(#"{"type":"state","state":"idle","reason":"restarting"}"#)
+        XCTAssertTrue(scheduleController.isAwaitingPlannedRestart)
+        XCTAssertEqual(scheduleStore.ephemeralNotice?.text, "正在应用配置并重启服务…")
+        XCTAssertEqual(scheduleStore.ephemeralNotice?.symbolName, "arrow.triangle.2.circlepath")
+        for attempt in 1...8 {
+            XCTAssertEqual(
+                scheduleController.reconnectDelaySeconds(forAttempt: attempt),
+                0.35,
+                accuracy: 0.001,
+                "Planned restart attempt \(attempt) must use fast 0.35s delay"
+            )
+        }
+        XCTAssertEqual(scheduleController.reconnectDelaySeconds(forAttempt: 9), 0.75, accuracy: 0.001)
+        XCTAssertEqual(scheduleController.reconnectDelaySeconds(forAttempt: 10), 1.35, accuracy: 0.001)
+
+        // 2. End-to-end planned restart across WS close, transient connect refused, loading, and ready
+        let store = makeIsolatedStore()
+        store.setStandbyMode(.alwaysOn, announce: false)
+        let ws1 = MockWebSocketConnection()
+        let ws2Refused = MockWebSocketConnection(openError: URLError(.cannotConnectToHost))
+        let ws3 = MockWebSocketConnection()
+        let mockAudio = MockAudioEngine()
+        let controller = LiveDuplexSessionController(
+            store: store,
+            audioEngine: mockAudio,
+            transportFactory: MockWebSocketFactory(connections: [ws1, ws2Refused, ws3]),
+            pingIntervalSeconds: 0,
+            maxBackoffSeconds: 5.0,
+            disconnectNoticeCooldownSeconds: 0.0,
+            micStartRetryDelaySeconds: 0.01,
+            plannedRestartFastReconnectDelaySeconds: 0.04
+        )
+        store.sessionController = controller
+
+        controller.connect(to: AppEndpointConfig())
+        try await Task.sleep(for: .milliseconds(30))
+        ws1.enqueueIncoming(.text(#"{"type":"session","session_id":"before-restart","ready":true,"phase":"ready","state":"idle","tts_speed":1.2,"models":{}}"#))
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(controller.isSessionReady)
+        XCTAssertTrue(controller.isCapturingAudio)
+
+        // Server signals planned restart before exiting to os.execv
+        ws1.enqueueIncoming(.text(#"{"type":"state","state":"idle","reason":"restarting"}"#))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(controller.isAwaitingPlannedRestart)
+        XCTAssertEqual(store.ephemeralNotice?.text, "正在应用配置并重启服务…")
+        XCTAssertEqual(store.ephemeralNotice?.symbolName, "arrow.triangle.2.circlepath")
+
+        // WS drops -> alarming disconnect notice must be suppressed while planned restart is active
+        ws1.failIncoming(URLError(.networkConnectionLost))
+        try await Task.sleep(for: .milliseconds(25))
+        XCTAssertNotEqual(store.ephemeralNotice?.text, "与语音服务连接已断开，正在重连…")
+        XCTAssertNotEqual(store.ephemeralNotice?.symbolName, "wifi.slash")
+        XCTAssertEqual(store.ephemeralNotice?.text, "正在应用配置并重启服务…")
+        XCTAssertTrue(controller.isAwaitingPlannedRestart)
+
+        // Wait for fast reconnect past ws2Refused onto ws3
+        try await Task.sleep(for: .milliseconds(150))
+        XCTAssertTrue(controller.isConnected)
+
+        // Loading snapshot keeps planned restart active until ready == true
+        ws3.enqueueIncoming(.text(#"{"type":"session","ready":false,"phase":"loading","state":"idle","tts_speed":1.4,"models":{}}"#))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(controller.isAwaitingPlannedRestart)
+        XCTAssertNotEqual(store.ephemeralNotice?.text, "服务已重启就绪")
+
+        // New session ready clears planned restart, announces ready, and auto-restores mic streaming
+        mockAudio.stopMicCapture()
+        XCTAssertFalse(controller.isCapturingAudio)
+        ws3.enqueueIncoming(.text(#"{"type":"session","session_id":"after-restart","ready":true,"phase":"ready","state":"idle","tts_speed":1.4,"models":{}}"#))
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertFalse(controller.isAwaitingPlannedRestart)
+        XCTAssertTrue(controller.isSessionReady)
+        XCTAssertEqual(store.ephemeralNotice?.text, "服务已重启就绪")
+        XCTAssertEqual(store.ephemeralNotice?.symbolName, "checkmark.circle")
+        XCTAssertEqual(store.ttsSpeed, 1.4, accuracy: 0.001)
+        XCTAssertTrue(controller.isCapturingAudio)
+        XCTAssertTrue(mockAudio.isMicStarted)
+        XCTAssertTrue(store.isMicActive)
+
+        let postRestartPCM = Data(repeating: 0x55, count: 640)
+        mockAudio.simulateMicFrame(postRestartPCM, energy: 0.5)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(ws3.sentMessages.contains(.binary(postRestartPCM)))
+
+        controller.disconnect()
+    }
+
+    @MainActor
+    func testPlannedRestartClearsOnBackendLoadFailedDisconnectAndExpiry() async throws {
+        let store = makeIsolatedStore()
+        let controller = LiveDuplexSessionController(
+            store: store,
+            audioEngine: MockAudioEngine(),
+            transportFactory: MockWebSocketFactory(connections: []),
+            pingIntervalSeconds: 0,
+            plannedRestartTimeoutSeconds: 0.06
+        )
+
+        // 1. Clears on BACKEND_LOAD_FAILED
+        controller.handleServerTextMessage(#"{"type":"state","state":"idle","reason":"restarting"}"#)
+        XCTAssertTrue(controller.isAwaitingPlannedRestart)
+        XCTAssertEqual(controller.reconnectDelaySeconds(forAttempt: 1), 0.35, accuracy: 0.001)
+
+        controller.handleServerTextMessage(#"{"type":"error","code":"BACKEND_LOAD_FAILED","message":"Invalid config","recoverable":false}"#)
+        XCTAssertFalse(controller.isAwaitingPlannedRestart)
+        XCTAssertEqual(controller.reconnectDelaySeconds(forAttempt: 1), 0.75, accuracy: 0.001)
+        XCTAssertEqual(controller.reconnectDelaySeconds(forAttempt: 1, backendLoadFailedAttempt: 1), 5.0, accuracy: 0.001)
+
+        // 2. Clears on explicit disconnect()
+        controller.handleServerTextMessage(#"{"type":"state","state":"idle","reason":"restarting"}"#)
+        XCTAssertTrue(controller.isAwaitingPlannedRestart)
+        controller.disconnect()
+        XCTAssertFalse(controller.isAwaitingPlannedRestart)
+
+        // 3. Auto-clears after expiry timeout if server never returns
+        controller.handleServerTextMessage(#"{"type":"state","state":"idle","reason":"restarting"}"#)
+        XCTAssertTrue(controller.isAwaitingPlannedRestart)
+        XCTAssertEqual(controller.reconnectDelaySeconds(forAttempt: 1), 0.35, accuracy: 0.001)
+
+        try await Task.sleep(for: .milliseconds(90))
+        XCTAssertFalse(controller.isAwaitingPlannedRestart)
+        XCTAssertEqual(controller.reconnectDelaySeconds(forAttempt: 1), 0.75, accuracy: 0.001)
+    }
+
+    func testBackendProcessManagerWriteRestartRequestCreatesValidAtomicJSON() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("afterslowly-restart-req-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let beforeTimestamp = Date().timeIntervalSince1970 - 1.0
+        let writtenURL = try BackendProcessManager.writeRestartRequest(in: tempDir)
+        let afterTimestamp = Date().timeIntervalSince1970 + 1.0
+
+        let expectedURL = tempDir.appendingPathComponent("logs/.restart-request.json", isDirectory: false)
+        XCTAssertEqual(writtenURL.standardizedFileURL, expectedURL.standardizedFileURL)
+        XCTAssertTrue(fm.fileExists(atPath: expectedURL.path))
+
+        let rawData = try Data(contentsOf: expectedURL)
+        let decoded = try JSONDecoder().decode(BackendProcessManager.RestartRequestPayload.self, from: rawData)
+        XCTAssertEqual(decoded.version, 1)
+        XCTAssertEqual(decoded.source, "macos_app")
+        XCTAssertEqual(decoded.reason, "desktop_restart")
+        XCTAssertGreaterThan(decoded.requestedAt, 0)
+        XCTAssertGreaterThanOrEqual(decoded.requestedAt, beforeTimestamp)
+        XCTAssertLessThanOrEqual(decoded.requestedAt, afterTimestamp)
+
+        // Verify exact wire JSON keys expected by the Python watcher
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+        XCTAssertEqual(obj["version"] as? Int, 1)
+        XCTAssertEqual(obj["source"] as? String, "macos_app")
+        XCTAssertEqual(obj["reason"] as? String, "desktop_restart")
+        XCTAssertGreaterThan(try XCTUnwrap(obj["requested_at"] as? Double), 0)
+
+        // Overwriting atomically succeeds cleanly
+        let secondURL = try BackendProcessManager.writeRestartRequest(in: tempDir, requestedAt: 1_700_000_000.25)
+        let secondDecoded = try JSONDecoder().decode(
+            BackendProcessManager.RestartRequestPayload.self,
+            from: try Data(contentsOf: secondURL)
+        )
+        XCTAssertEqual(secondDecoded.requestedAt, 1_700_000_000.25, accuracy: 0.0001)
+    }
+
+    @MainActor
+    func testRestartManagedBackendWritesRestartRequestForReachableExternalCLIDaemon() async throws {
+        final class ExternalHealthURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var responseJSON: Data = Data()
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                let http = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Self.responseJSON)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        ExternalHealthURLProtocol.responseJSON = Data("""
+        {
+          "ok": true,
+          "ready": true,
+          "phase": "ready",
+          "version": "1",
+          "audio": { "in_hz": 16000, "out_hz": 24000 },
+          "tts_speed": 1.2,
+          "active_sessions": 1,
+          "active_tasks": 0,
+          "models": {}
+        }
+        """.utf8)
+
+        let fm = FileManager.default
+        let tempInstance = fm.temporaryDirectory
+            .appendingPathComponent("afterslowly-ext-restart-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempInstance, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempInstance) }
+
+        let suiteName = "com.duplexvoice.extrestart.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(tempInstance.path, forKey: BackendProcessManager.instanceDirDefaultsKey)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [ExternalHealthURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+
+        let store = makeIsolatedStore()
+        let manager = BackendProcessManager(
+            endpoint: .defaultLocal,
+            store: store,
+            session: mockSession,
+            defaults: defaults,
+            environment: [:]
+        )
+
+        manager.restartManagedBackend()
+        try await Task.sleep(for: .milliseconds(80))
+
+        let triggerURL = tempInstance.appendingPathComponent("logs/.restart-request.json", isDirectory: false)
+        XCTAssertTrue(fm.fileExists(atPath: triggerURL.path), "restartManagedBackend must write logs/.restart-request.json for reachable external daemon")
+
+        let decoded = try JSONDecoder().decode(
+            BackendProcessManager.RestartRequestPayload.self,
+            from: try Data(contentsOf: triggerURL)
+        )
+        XCTAssertEqual(decoded.version, 1)
+        XCTAssertEqual(decoded.source, "macos_app")
+        XCTAssertEqual(decoded.reason, "desktop_restart")
+        XCTAssertGreaterThan(decoded.requestedAt, 0)
+
+        XCTAssertEqual(store.backendPhase, .starting)
+        XCTAssertEqual(store.ephemeralNotice?.text, "正在重启语音服务…")
+        XCTAssertEqual(store.ephemeralNotice?.symbolName, "arrow.triangle.2.circlepath")
+        XCTAssertFalse(store.backendManagedByApp)
+
+        // Brief offline gap during external os.execv keeps .starting instead of flashing .disconnected
+        manager.markOfflineIfNotStarting()
+        XCTAssertEqual(store.backendPhase, .starting)
+
+        manager.stopMonitoring()
+    }
+
+    @MainActor
+    func testPlannedRestartCallbackTriggersExternalRestartGraceAndPreventsDuplicateAutoLaunch() async throws {
+        final class RestartGraceHealthURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var shouldSucceed: Bool = false
+            nonisolated(unsafe) static var pollCount: Int = 0
+            nonisolated(unsafe) static var responseJSON: Data = Data()
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.pollCount += 1
+                if !Self.shouldSucceed {
+                    client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+                    return
+                }
+                let http = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Self.responseJSON)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+
+            override func stopLoading() {}
+        }
+
+        RestartGraceHealthURLProtocol.shouldSucceed = false
+        RestartGraceHealthURLProtocol.pollCount = 0
+        RestartGraceHealthURLProtocol.responseJSON = Data("""
+        {
+          "ok": true,
+          "ready": true,
+          "phase": "ready",
+          "version": "1",
+          "audio": { "in_hz": 16000, "out_hz": 24000 },
+          "tts_speed": 1.2,
+          "active_sessions": 1,
+          "active_tasks": 0,
+          "models": {}
+        }
+        """.utf8)
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("afterslowly-grace-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let spawnedMarker = tempDir.appendingPathComponent("spawned.marker")
+        let fakeCLI = tempDir.appendingPathComponent("fake-afterslowly")
+        try "#!/bin/sh\ntouch \"\(spawnedMarker.path)\"\nexit 0\n".write(to: fakeCLI, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeCLI.path)
+
+        let suiteName = "com.duplexvoice.grace.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(tempDir.path, forKey: BackendProcessManager.instanceDirDefaultsKey)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [RestartGraceHealthURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+
+        let store = makeIsolatedStore()
+        store.backendPhase = .ready
+
+        let manager = BackendProcessManager(
+            endpoint: .defaultLocal,
+            store: store,
+            session: mockSession,
+            defaults: defaults,
+            environment: ["AFTERSLOWLY_BIN": fakeCLI.path]
+        )
+        let controller = LiveDuplexSessionController(
+            store: store,
+            audioEngine: MockAudioEngine(),
+            transportFactory: MockWebSocketFactory(connections: []),
+            pingIntervalSeconds: 0
+        )
+
+        var plannedRestartCallbackCount = 0
+        controller.onPlannedRestartStarted = { [weak manager] in
+            plannedRestartCallbackCount += 1
+            manager?.beginExternalRestartGrace(durationSeconds: 30.0)
+        }
+
+        // Routine state transitions must NOT trigger planned-restart callback
+        controller.handleServerTextMessage(#"{"type":"state","state":"listening","turn_id":1}"#)
+        controller.handleServerTextMessage(#"{"type":"state","state":"idle","reason":"silent"}"#)
+        XCTAssertEqual(plannedRestartCallbackCount, 0)
+        XCTAssertEqual(store.backendPhase, .ready)
+
+        // Planned restart state fires callback -> puts BackendProcessManager into 30s grace & .starting
+        controller.handleServerTextMessage(#"{"type":"state","state":"idle","reason":"restarting"}"#)
+        XCTAssertEqual(plannedRestartCallbackCount, 1)
+        XCTAssertEqual(store.backendPhase, .starting)
+
+        // Background health monitoring polls while :8765 is offline mid-execv -> MUST stay .starting & NOT spawn duplicate CLI
+        manager.startMonitoring(autoLaunchIfOffline: true)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertGreaterThanOrEqual(RestartGraceHealthURLProtocol.pollCount, 1)
+        XCTAssertEqual(store.backendPhase, .starting)
+        XCTAssertFalse(store.backendManagedByApp)
+        XCTAssertFalse(fm.fileExists(atPath: spawnedMarker.path), "External restart grace must prevent duplicate local auto-launch")
+
+        // Once restarted server responds healthy, grace completes cleanly
+        manager.stopMonitoring()
+        RestartGraceHealthURLProtocol.shouldSucceed = true
+        let recovered = await manager.pollHealthOnce()
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(store.backendPhase, .ready)
+
+        // Subsequent unexpected offline transition after recovery returns to .disconnected normally
+        RestartGraceHealthURLProtocol.shouldSucceed = false
+        let offlineAfterRecovery = await manager.pollHealthOnce()
+        XCTAssertFalse(offlineAfterRecovery)
+        XCTAssertEqual(store.backendPhase, .disconnected)
+
+        // beginExternalRestartGrace must never swallow an explicit .error phase
+        store.backendPhase = .error("Missing API key")
+        manager.beginExternalRestartGrace(durationSeconds: 30.0)
+        XCTAssertEqual(store.backendPhase, .error("Missing API key"))
+
+        controller.disconnect()
+    }
+
+    @MainActor
+    func testRestartManagedBackendInFlightGuardAndMenuBarRestartTitle() async throws {
+        final class DelayedHealthURLProtocol: URLProtocol, @unchecked Sendable {
+            nonisolated(unsafe) static var requestCount: Int = 0
+            nonisolated(unsafe) static var responseJSON: Data = Data()
+
+            override class func canInit(with request: URLRequest) -> Bool { true }
+            override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+            override func startLoading() {
+                Self.requestCount += 1
+                let reqURL = request.url!
+                let clientRef = client
+                let payload = Self.responseJSON
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.04) {
+                    let http = HTTPURLResponse(
+                        url: reqURL,
+                        statusCode: 200,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Content-Type": "application/json"]
+                    )!
+                    clientRef?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+                    clientRef?.urlProtocol(self, didLoad: payload)
+                    clientRef?.urlProtocolDidFinishLoading(self)
+                }
+            }
+
+            override func stopLoading() {}
+        }
+
+        DelayedHealthURLProtocol.requestCount = 0
+        DelayedHealthURLProtocol.responseJSON = Data("""
+        {
+          "ok": true,
+          "ready": true,
+          "phase": "ready",
+          "version": "1",
+          "audio": { "in_hz": 16000, "out_hz": 24000 },
+          "tts_speed": 1.2,
+          "active_sessions": 1,
+          "active_tasks": 0,
+          "models": {}
+        }
+        """.utf8)
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory
+            .appendingPathComponent("afterslowly-inflight-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let suiteName = "com.duplexvoice.inflight.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        defaults.set(tempDir.path, forKey: BackendProcessManager.instanceDirDefaultsKey)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [DelayedHealthURLProtocol.self]
+        let mockSession = URLSession(configuration: cfg)
+
+        let store = makeIsolatedStore()
+        let manager = BackendProcessManager(
+            endpoint: .defaultLocal,
+            store: store,
+            session: mockSession,
+            defaults: defaults,
+            environment: [:]
+        )
+
+        // Rapid double-click must only execute a single in-flight restart request
+        manager.restartManagedBackend()
+        manager.restartManagedBackend()
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(DelayedHealthURLProtocol.requestCount, 1)
+        XCTAssertEqual(store.backendPhase, .starting)
+        manager.stopMonitoring()
+
+        // Menu bar restart item titles across all modes
+        XCTAssertEqual(
+            MenuBarController.restartMenuItemTitle(
+                shouldManageLocalBackend: false,
+                backendManagedByApp: false,
+                backendPhase: .ready
+            ),
+            "刷新远端后端连接"
+        )
+        XCTAssertEqual(
+            MenuBarController.restartMenuItemTitle(
+                shouldManageLocalBackend: true,
+                backendManagedByApp: true,
+                backendPhase: .ready
+            ),
+            "重启托管的本地后端"
+        )
+        XCTAssertEqual(
+            MenuBarController.restartMenuItemTitle(
+                shouldManageLocalBackend: true,
+                backendManagedByApp: false,
+                backendPhase: .ready
+            ),
+            "重启本地语音服务"
+        )
+        XCTAssertEqual(
+            MenuBarController.restartMenuItemTitle(
+                shouldManageLocalBackend: true,
+                backendManagedByApp: false,
+                backendPhase: .disconnected
+            ),
+            "启动 / 刷新本地后端连接"
+        )
+    }
 }

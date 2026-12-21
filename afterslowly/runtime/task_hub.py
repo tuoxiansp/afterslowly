@@ -69,9 +69,9 @@ TASK_TOOL_SCHEMAS: list[dict[str, Any]] = [
     ),
     _tool_schema(
         "task_message",
-        "Send follow-up instructions to a background task or answer its `needs_input` question.",
+        "Continue or steer an existing background task session (active or completed) with follow-up instructions, or answer its `needs_input` question.",
         {
-            "task_id": "ID of the tracked background task.",
+            "task_id": "ID of the tracked background task session to reuse.",
             "message": "Follow-up message or user answer to forward.",
         },
         required=("task_id", "message"),
@@ -288,8 +288,8 @@ class TaskHub:
             return {"ok": False, "error": "task_not_found", "task_id": tid}
         if not cleaned:
             return {"ok": False, "error": "empty_message", "task_id": tid}
-        if not rec.is_active:
-            return {"ok": False, "error": "task_not_active", "task_id": tid, "status": rec.status}
+        if rec.status == "cancelled":
+            return {"ok": False, "error": "task_cancelled", "task_id": tid, "status": rec.status}
 
         prev_status, prev_updated = rec.status, rec.updated_at
         rec.status, rec.updated_at = "running", time.time()

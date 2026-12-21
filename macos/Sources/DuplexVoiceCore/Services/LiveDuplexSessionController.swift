@@ -198,6 +198,18 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
     public private(set) var consecutiveReconnectAttempts: Int = 0
     public private(set) var consecutiveBackendLoadFailures: Int = 0
 
+    /// True when the server announced a planned self-restart (`state.reason == "restarting"`)
+    /// and the expiry window has not yet elapsed.
+    public var isAwaitingPlannedRestart: Bool {
+        guard let started = plannedRestartStartedUptime else { return false }
+        return (ProcessInfo.processInfo.systemUptime - started) < plannedRestartTimeoutSeconds
+    }
+
+    /// Invoked whenever the server signals a planned self-restart (`state.reason == "restarting"`),
+    /// allowing `BackendProcessManager` to enter an external-restart grace window without spawning
+    /// a duplicate local backend process.
+    public var onPlannedRestartStarted: (() -> Void)?
+
     public var hasActivePlayback: Bool {
         playbackTracker.hasActivePlayback
     }
@@ -216,6 +228,9 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
     private let disconnectNoticeCooldownSeconds: Double
     private let micStartRetryDelaySeconds: Double
     private let micStartMaxAttempts: Int
+    private let plannedRestartTimeoutSeconds: Double
+    private let plannedRestartFastReconnectDelaySeconds: Double
+    private let plannedRestartFastReconnectAttempts: Int
 
     private var endpoint: AppEndpointConfig?
     private var shouldStayConnected: Bool = false
@@ -224,6 +239,7 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
     private var currentConnectionBecameReady: Bool = false
     private var currentConnectionOpenedUptime: TimeInterval = 0
     private var lastDisconnectNoticeUptime: TimeInterval = -.infinity
+    private var plannedRestartStartedUptime: TimeInterval?
 
     private var playbackTracker = DuplexTurnPlaybackTracker()
     private var activeConnection: DuplexWebSocketConnection?
@@ -258,7 +274,10 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
         backendLoadFailedBackoffSeconds: [Double] = [5.0, 15.0, 30.0],
         disconnectNoticeCooldownSeconds: Double = 10.0,
         micStartRetryDelaySeconds: Double = 0.2,
-        micStartMaxAttempts: Int = 3
+        micStartMaxAttempts: Int = 3,
+        plannedRestartTimeoutSeconds: Double = 30.0,
+        plannedRestartFastReconnectDelaySeconds: Double = 0.35,
+        plannedRestartFastReconnectAttempts: Int = 8
     ) {
         self.store = store
         self.audioEngine = audioEngine ?? AVDuplexAudioEngine()
@@ -272,6 +291,9 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
         self.disconnectNoticeCooldownSeconds = max(0.0, disconnectNoticeCooldownSeconds)
         self.micStartRetryDelaySeconds = max(0.0, micStartRetryDelaySeconds)
         self.micStartMaxAttempts = max(1, micStartMaxAttempts)
+        self.plannedRestartTimeoutSeconds = max(0.0, plannedRestartTimeoutSeconds)
+        self.plannedRestartFastReconnectDelaySeconds = max(0.0, plannedRestartFastReconnectDelaySeconds)
+        self.plannedRestartFastReconnectAttempts = max(0, plannedRestartFastReconnectAttempts)
 
         self.audioEngine.headphoneModeEnabled = store.headphoneModeEnabled
         wireAudioEngineCallbacks()
@@ -281,6 +303,9 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
 
     public func connect(to endpoint: AppEndpointConfig) {
         let hadActiveConnection = (activeConnection != nil || isConnected)
+        if let previousEndpoint = self.endpoint, previousEndpoint != endpoint {
+            clearPlannedRestart()
+        }
         self.endpoint = endpoint
         shouldStayConnected = true
 
@@ -299,6 +324,7 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
 
     public func disconnect() {
         shouldStayConnected = false
+        clearPlannedRestart()
         connectionLoopTask?.cancel()
         connectionLoopTask = nil
         micActivationGeneration &+= 1
@@ -746,7 +772,8 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
             store.applyDuplexState(.idle)
         }
 
-        if wasUnexpected && wasReady && !hadLoadFailure {
+        let awaitingPlannedRestart = isPlannedRestartActive()
+        if wasUnexpected && wasReady && !hadLoadFailure && !awaitingPlannedRestart {
             let now = ProcessInfo.processInfo.systemUptime
             if now - lastDisconnectNoticeUptime >= disconnectNoticeCooldownSeconds {
                 lastDisconnectNoticeUptime = now
@@ -855,10 +882,47 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
         continuation.yield(.text(jsonString))
     }
 
+    private func enterPlannedRestart(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        plannedRestartStartedUptime = now
+        onPlannedRestartStarted?()
+        store.showEphemeralNotice(
+            "正在应用配置并重启服务…",
+            symbolName: "arrow.triangle.2.circlepath",
+            durationSeconds: 6.0
+        )
+    }
+
+    private func clearPlannedRestart() {
+        plannedRestartStartedUptime = nil
+    }
+
+    private func isPlannedRestartActive(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard let started = plannedRestartStartedUptime else { return false }
+        if (now - started) >= plannedRestartTimeoutSeconds {
+            plannedRestartStartedUptime = nil
+            return false
+        }
+        return true
+    }
+
+    private func consumePlannedRestartIfActive(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        guard isPlannedRestartActive(now: now) else { return false }
+        plannedRestartStartedUptime = nil
+        return true
+    }
+
     internal func reconnectDelaySeconds(forAttempt attempt: Int, backendLoadFailedAttempt: Int = 0) -> Double {
         if backendLoadFailedAttempt > 0 {
             let idx = min(backendLoadFailedBackoffSeconds.count - 1, max(0, backendLoadFailedAttempt - 1))
             return backendLoadFailedBackoffSeconds[idx]
+        }
+        if isPlannedRestartActive() {
+            if attempt <= plannedRestartFastReconnectAttempts {
+                return plannedRestartFastReconnectDelaySeconds
+            }
+            let backoffAttempt = attempt - plannedRestartFastReconnectAttempts
+            let exponent = Double(max(0, backoffAttempt - 1))
+            return min(maxBackoffSeconds, 0.75 * pow(1.8, exponent))
         }
         let exponent = Double(max(0, attempt - 1))
         return min(maxBackoffSeconds, 0.75 * pow(1.8, exponent))
@@ -874,6 +938,7 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
 
         switch event {
         case .session(let payload):
+            let wasSessionReady = isSessionReady
             // Respect the backend's persisted TTS speed instead of overwriting it with stale local defaults.
             store.applySessionSnapshot(
                 ready: payload.ready,
@@ -882,11 +947,15 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
                 ttsSpeed: payload.ttsSpeed
             )
 
+            let completedPlannedRestart: Bool
             if payload.ready {
                 currentConnectionBecameReady = true
                 consecutiveReconnectAttempts = 0
                 consecutiveBackendLoadFailures = 0
                 lastDisconnectNoticeUptime = -.infinity
+                completedPlannedRestart = consumePlannedRestartIfActive()
+            } else {
+                completedPlannedRestart = false
             }
 
             if let sessionId = payload.sessionId, !sessionId.isEmpty {
@@ -908,6 +977,9 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
                         store.applyDuplexState(payload.state)
                     }
                     syncSendPipelineGate()
+                    if payload.ready && !wasSessionReady {
+                        reconcileMicrophoneState(allowPermissionPrompt: true)
+                    }
                 }
             } else {
                 // Pre-session handshake while runtime models are loading (no `session_id` yet).
@@ -915,11 +987,22 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
                 syncSendPipelineGate()
             }
 
+            if completedPlannedRestart {
+                store.showEphemeralNotice(
+                    "服务已重启就绪",
+                    symbolName: "checkmark.circle",
+                    durationSeconds: 2.2
+                )
+            }
+
         case .state(let payload):
             if let turnId = payload.turnId {
                 playbackTracker.currentTurnId = turnId
             }
             store.applyDuplexState(payload.state, reason: payload.reason)
+            if payload.reason == "restarting" {
+                enterPlannedRestart()
+            }
             syncSendPipelineGate()
 
         case .subtitle(let payload):
@@ -968,6 +1051,7 @@ public final class LiveDuplexSessionController: DuplexSessionControlling {
         case .error(let payload):
             if payload.code == "BACKEND_LOAD_FAILED" {
                 sawBackendLoadFailedOnCurrentConnection = true
+                clearPlannedRestart()
             }
             store.applyServerError(
                 code: payload.code,

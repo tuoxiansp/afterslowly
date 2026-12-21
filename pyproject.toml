@@ -1,6 +1,6 @@
 [project]
 name = "afterslowly"
-version = "0.2.0"
+version = "0.3.0"
 description = "After Slowly v3 — Pi-minimal, voice-first local full-duplex Ambient ADE with pluggable ASR, Turn Detection, TTS, and dual-agent (Coordinator + Worker) orchestration"
 readme = "README.md"
 license = { file = "LICENSE" }

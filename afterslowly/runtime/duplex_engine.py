@@ -191,6 +191,7 @@ class DuplexEngine:
         self._state: DuplexState = DuplexState.IDLE
         self._turn_id: int = 0
         self._running: bool = False
+        self._restart_draining: bool = False
 
         # Audio framing & ingestion queue
         self._chunker = FrameChunker(self.step_samples)
@@ -282,6 +283,30 @@ class DuplexEngine:
     def active_agent_task_ids(self) -> frozenset[str]:
         return frozenset(self._active_agent_task_ids)
 
+    @property
+    def is_turn_active(self) -> bool:
+        """Return True while a response, tool call, or TTS playback tail is still in progress."""
+        if self._state in (
+            DuplexState.THINKING,
+            DuplexState.SPEAKING,
+            DuplexState.INTERRUPTED,
+        ):
+            return True
+        if self._response_task is not None and not self._response_task.done():
+            return True
+        if self._playback_wait_task is not None and not self._playback_wait_task.done():
+            return True
+        return False
+
+    @property
+    def restart_draining(self) -> bool:
+        return self._restart_draining
+
+    def begin_restart_drain(self) -> None:
+        """Stop accepting new turns while letting any in-flight response & TTS playback finish."""
+        self._restart_draining = True
+        self._drain_proactive_queue()
+
     # ------------------------------------------------------------------
     # Lifecycle & control API
     # ------------------------------------------------------------------
@@ -291,6 +316,7 @@ class DuplexEngine:
         if self._running:
             return
         self._running = True
+        self._restart_draining = False
         self._active_agent_task_ids.clear()
         self._reset_local_buffers()
 
@@ -545,6 +571,8 @@ class DuplexEngine:
 
     async def inject_text(self, user_text: str) -> int:
         """Bypass mic/ASR and immediately trigger a dialogue + TTS turn."""
+        if self._restart_draining:
+            return self._turn_id
         if not self._running:
             await self.start()
         text = (user_text or "").strip()
@@ -683,7 +711,7 @@ class DuplexEngine:
         delay_ms: int | None = None,
     ) -> asyncio.Task[None] | None:
         """Speak an optional user-configured TTS greeting if still IDLE after a pause."""
-        if not self._running or not self.config.reconnect_greeting:
+        if not self._running or self._restart_draining or not self.config.reconnect_greeting:
             return None
         raw = text if text is not None else self.config.reconnect_greeting_text
         greeting_text = (raw or "").strip()
@@ -762,7 +790,7 @@ class DuplexEngine:
 
                     if not self._running:
                         return
-                    if self._proactive_generation != dispatch_gen:
+                    if self._restart_draining or self._proactive_generation != dispatch_gen:
                         break
                     if self._state != DuplexState.IDLE:
                         continue
@@ -902,6 +930,8 @@ class DuplexEngine:
         decision: JevDecision,
         chunk_ms: float,
     ) -> None:
+        if self._restart_draining:
+            return
         th = self.thresholds
         speech_detected = (
             decision.speech_prob >= max(0.75, th.speech_start_threshold)
@@ -925,6 +955,12 @@ class DuplexEngine:
         decision: JevDecision,
         chunk_ms: float,
     ) -> None:
+        if self._restart_draining:
+            self._reset_listening_buffers()
+            async with self._jev_lock:
+                await self.jev.areset()
+            await self._set_state(DuplexState.IDLE, reason="restart_drain")
+            return
         th = self.thresholds
         self._append_utterance_chunk(chunk)
 
@@ -979,6 +1015,11 @@ class DuplexEngine:
         decision: JevDecision,
         chunk_ms: float,
     ) -> None:
+        if self._restart_draining:
+            self._consecutive_barge_in_steps = 0
+            self._barge_candidate_chunks.clear()
+            self._barge_candidate_silence_ms = 0.0
+            return
         th = self.thresholds
         is_candidate_speech = (
             decision.speech_prob >= th.speech_start_threshold
@@ -1445,6 +1486,7 @@ class DuplexEngine:
         tts_seq = 0
         total_audio_ms = 0.0
         tts_started_at: float | None = None
+        playhead_end: float = 0.0
         llm_silent = False
         pipeline_error = False
         effective_user_text = user_text
@@ -1586,7 +1628,7 @@ class DuplexEngine:
                             await get_task
 
         async def _tts_consumer() -> None:
-            nonlocal tts_ttfa_ms, tts_seq, total_audio_ms, tts_started_at, pipeline_error
+            nonlocal tts_ttfa_ms, tts_seq, total_audio_ms, tts_started_at, playhead_end, pipeline_error
             cancel_wait: asyncio.Task[bool] = asyncio.create_task(cancel_event.wait())
             try:
                 first_clause = await _next_clause_or_cancel(cancel_wait)
@@ -1644,6 +1686,7 @@ class DuplexEngine:
                             tts_seq += 1
                             dur_ms = tts_chunk.duration_ms
                             total_audio_ms += dur_ms
+                            playhead_end = max(playhead_end, now) + (dur_ms / 1000.0)
                             if self._active_turn and self._active_turn.turn_id == turn_id:
                                 self._active_turn.total_audio_ms = total_audio_ms
 
@@ -1750,8 +1793,7 @@ class DuplexEngine:
                 return
 
             if self._state == DuplexState.SPEAKING and tts_started_at is not None:
-                elapsed_ms = (time.perf_counter() - tts_started_at) * 1000.0
-                remaining_ms = max(0.0, total_audio_ms - elapsed_ms)
+                remaining_ms = max(0.0, (playhead_end - time.perf_counter()) * 1000.0)
                 if remaining_ms > 50.0:
                     self._playback_wait_task = asyncio.create_task(
                         self._wait_for_playback_tail(turn_id, (remaining_ms + 200.0) / 1000.0),
@@ -1767,12 +1809,14 @@ class DuplexEngine:
                     await self.jev.areset()
                 self._consecutive_barge_in_steps = 0
                 self._speaking_audio_ms = 0.0
-                if self._barge_candidate_chunks:
+                if self._barge_candidate_chunks and not self._restart_draining:
                     captured = list(self._barge_candidate_chunks)
                     self._barge_candidate_chunks.clear()
                     self._barge_candidate_silence_ms = 0.0
                     await self._seed_listening_from_frames(captured, reason="post_turn_continuation")
                 else:
+                    self._barge_candidate_chunks.clear()
+                    self._barge_candidate_silence_ms = 0.0
                     reason = "silent" if llm_silent else "response_complete"
                     await self._set_state(DuplexState.IDLE, reason=reason)
         finally:

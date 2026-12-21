@@ -13,13 +13,14 @@ Pure Wire Contract v1:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 import contextlib
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import json
 import logging
 import os
+from pathlib import Path
 import struct
 import sys
 import time
@@ -32,7 +33,14 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 from afterslowly.core.audio_utils import float32_to_pcm16_bytes, pcm16_bytes_to_float32
-from afterslowly.core.config import AppConfig, DuplexThresholds
+from afterslowly.core.config import (
+    AppConfig,
+    DuplexThresholds,
+    RESTART_REQUEST_FILENAME,
+    read_restart_request,
+    sanitize_restart_announce,
+    validate_config_file,
+)
 from afterslowly.core.interfaces import (
     ASRBackend, DialogueAgent, JevBackend, TTSBackend, WorkerBackend, clamp_tts_speed,
 )
@@ -49,6 +57,8 @@ AUDIO_FRAME_HEADER_SIZE = struct.calcsize(AUDIO_FRAME_HEADER_FMT)
 WIRE_PROTOCOL_VERSION = "1"
 LOG_FORMAT = "%(asctime)s.%(msecs)03d [%(levelname)s] %(name)s: %(message)s"
 LOG_DATEFMT = "%Y-%m-%d %H:%M:%S"
+DEFAULT_POST_RESTART_GREETING = "重启好了，我回来了。"
+POST_RESTART_GREETING_TTL_S = 180.0
 
 
 def pack_tts_audio_frame(
@@ -163,11 +173,15 @@ class RuntimeState:
         else:
             worker_active = self.task_hub is not None or self.config.worker_agent.is_active_delegation
             prompt_append = self.config.coordinator_agent.extra.get("system_prompt_append")
+            has_native_tools = bool(
+                getattr(getattr(raw_agent, "capabilities", None), "tool_access", False)
+            )
             wrapped = VoiceAgentMiddleware(
                 raw_agent,
                 system_prompt_append=str(prompt_append) if prompt_append else None,
                 worker_enabled=worker_active,
                 worker_agent=self.config.worker_agent if worker_active else None,
+                config_file=self.config.config_file if has_native_tools else None,
             )
         if self.task_hub is not None:
             self.task_hub.attach_to_agent(wrapped)
@@ -379,6 +393,12 @@ def create_app(
     worker: WorkerBackend | None = None,
     task_hub: TaskHub | None = None,
     plugin_registry: PluginRegistry | None = None,
+    enable_restart_watcher: bool = True,
+    restart_poll_interval_s: float = 0.15,
+    restart_drain_timeout_s: float = 15.0,
+    post_restart_pending: bool = False,
+    post_restart_announce: str | None = None,
+    post_restart_at: float | None = None,
 ) -> FastAPI:
     """Create the Pi-minimal After Slowly runtime ASGI application."""
     configure_logging()
@@ -394,7 +414,44 @@ def create_app(
         tts=tts, agent=agent, worker=worker, task_hub=task_hub,
     )
     active_engines: set[DuplexEngine] = set()
+    active_ws_senders: set[Callable[[dict[str, Any]], Awaitable[None]]] = set()
+    active_ws_closers: set[Callable[[], Awaitable[None]]] = set()
     preload_task: asyncio.Task[Any] | None = None
+    restart_watcher_task: asyncio.Task[Any] | None = None
+    restart_draining: bool = False
+    pending_post_restart: bool = bool(post_restart_pending)
+    pending_post_restart_announce: str | None = sanitize_restart_announce(post_restart_announce)
+    pending_post_restart_at: float | None = (
+        float(post_restart_at)
+        if post_restart_at is not None
+        else (time.time() if pending_post_restart else None)
+    )
+
+    def _consume_post_restart_greeting() -> str | None:
+        nonlocal pending_post_restart, pending_post_restart_announce, pending_post_restart_at
+        if not pending_post_restart:
+            return None
+        pending_post_restart = False
+        app.state.post_restart_pending = False
+        announce = pending_post_restart_announce
+        pending_post_restart_announce = None
+        ts = pending_post_restart_at
+        pending_post_restart_at = None
+        if not cfg.reconnect_greeting:
+            return None
+        if ts is not None and (time.time() - ts) > POST_RESTART_GREETING_TTL_S:
+            return None
+        return announce or cfg.reconnect_greeting_text or DEFAULT_POST_RESTART_GREETING
+
+    async def _broadcast_ws(payload: dict[str, Any]) -> None:
+        for sender in list(active_ws_senders):
+            with contextlib.suppress(Exception):
+                await sender(payload)
+
+    async def _close_active_websockets() -> None:
+        for closer in list(active_ws_closers):
+            with contextlib.suppress(Exception):
+                await closer()
 
     def _apply_config_update(tts_speed: float | None, raw_thresholds: dict[str, Any] | None) -> None:
         changed = False
@@ -418,16 +475,111 @@ def create_app(
             with contextlib.suppress(OSError):
                 cfg.save_persisted()
 
+    async def _restart_watcher_loop() -> None:
+        nonlocal restart_draining
+        watcher_started_at = time.time()
+        poll_s = max(0.01, float(restart_poll_interval_s))
+        drain_timeout_s = max(0.05, float(restart_drain_timeout_s))
+        while True:
+            await asyncio.sleep(poll_s)
+            trigger_path: Path = app.state.restart_request_file
+            if not trigger_path.exists():
+                continue
+
+            req = read_restart_request(trigger_path)
+            with contextlib.suppress(OSError):
+                trigger_path.unlink()
+
+            raw_requested_at = (req or {}).get("requested_at")
+            if (
+                isinstance(raw_requested_at, (int, float))
+                and not isinstance(raw_requested_at, bool)
+                and float(raw_requested_at) < (watcher_started_at - 0.05)
+            ):
+                logger.warning(
+                    "Ignoring stale pre-boot restart request (requested_at=%.3f < watcher_started_at=%.3f, trigger=%s)",
+                    float(raw_requested_at),
+                    watcher_started_at,
+                    trigger_path,
+                )
+                continue
+
+            reason = str((req or {}).get("reason") or "restart_requested")
+            source = str((req or {}).get("source") or "unknown")
+            announce = sanitize_restart_announce((req or {}).get("announce"))
+            logger.info(
+                "Received graceful restart request from %s (reason=%s, trigger=%s)",
+                source,
+                reason,
+                trigger_path,
+            )
+
+            cfg_ok, cfg_errors = validate_config_file(cfg.config_file)
+            if not cfg_ok:
+                err_msg = "; ".join(cfg_errors) or f"Invalid config file: {cfg.config_file}"
+                logger.error("Aborting planned restart due to invalid config.json: %s", err_msg)
+                await _broadcast_ws(
+                    {
+                        "type": "error",
+                        "code": "CONFIG_INVALID",
+                        "message": err_msg,
+                        "recoverable": True,
+                    }
+                )
+                continue
+
+            restart_draining = True
+            app.state.restart_draining = True
+            for eng in list(active_engines):
+                eng.begin_restart_drain()
+
+            waited_for_turn = False
+            drain_deadline = time.monotonic() + drain_timeout_s
+            while any(eng.is_turn_active for eng in list(active_engines)):
+                waited_for_turn = True
+                if time.monotonic() >= drain_deadline:
+                    logger.warning(
+                        "Restart drain timed out after %.1fs with active turn(s); proceeding with restart",
+                        drain_timeout_s,
+                    )
+                    break
+                await asyncio.sleep(0.05)
+
+            await asyncio.sleep(0.25 if waited_for_turn else 0.10)
+            await _broadcast_ws({"type": "state", "state": "idle", "reason": "restarting"})
+            await asyncio.sleep(0.15)
+
+            with contextlib.suppress(OSError):
+                trigger_path.unlink()
+
+            app.state.restart_announce = announce
+            app.state.restart_requested = True
+            uvicorn_srv = getattr(app.state, "uvicorn_server", None)
+            if uvicorn_srv is not None:
+                uvicorn_srv.should_exit = True
+                await _close_active_websockets()
+            return
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        nonlocal preload_task
+        nonlocal preload_task, restart_watcher_task
         if cfg.preload_models and not runtime.is_ready:
             preload_task = asyncio.create_task(runtime.ensure_loaded(), name="afterslowly-preload")
         elif runtime.task_hub is not None and not runtime.task_hub.is_running:
             await runtime.task_hub.start()
+        if enable_restart_watcher:
+            restart_watcher_task = asyncio.create_task(
+                _restart_watcher_loop(), name="afterslowly-restart-watcher"
+            )
         try:
             yield
         finally:
+            if restart_watcher_task is not None:
+                if not restart_watcher_task.done():
+                    restart_watcher_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await restart_watcher_task
+                restart_watcher_task = None
             if preload_task is not None and not preload_task.done():
                 preload_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -436,10 +588,18 @@ def create_app(
                 with contextlib.suppress(Exception):
                     await eng.stop()
             active_engines.clear()
+            active_ws_senders.clear()
+            active_ws_closers.clear()
             await runtime.shutdown()
 
     app = FastAPI(title="After Slowly Runtime", version="1.0.0", lifespan=lifespan)
     app.state.config, app.state.runtime, app.state.plugin_registry, app.state.active_engines = cfg, runtime, plugins, active_engines
+    app.state.restart_requested = False
+    app.state.restart_announce = None
+    app.state.restart_draining = False
+    app.state.post_restart_pending = pending_post_restart
+    app.state.uvicorn_server = None
+    app.state.restart_request_file = cfg.logs_dir / RESTART_REQUEST_FILENAME
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_build_cors_origins(cfg.port, cfg.extra_cors_origins()),
@@ -471,6 +631,12 @@ def create_app(
             async with send_lock:
                 await websocket.send_bytes(pack_tts_audio_frame(turn_id, seq, sample_rate, samples))
 
+        async def close_for_restart() -> None:
+            async with send_lock:
+                await websocket.close(code=1012, reason="restarting")
+
+        active_ws_senders.add(send_json)
+        active_ws_closers.add(close_for_restart)
         try:
             await send_json(runtime.v1_session_event())
             if not runtime.is_ready:
@@ -489,8 +655,12 @@ def create_app(
             )
             active_engines.add(engine)
             await engine.start()
+            if restart_draining:
+                engine.begin_restart_drain()
             await send_json(runtime.v1_session_event(session_id=engine.session_id, state=engine.state.value))
-            greeting_task = engine.schedule_reconnect_greeting()
+            post_restart_text = _consume_post_restart_greeting()
+            if post_restart_text:
+                greeting_task = engine.schedule_reconnect_greeting(text=post_restart_text)
 
             while True:
                 msg = await websocket.receive()
@@ -545,6 +715,8 @@ def create_app(
             with contextlib.suppress(Exception):
                 await send_error("WEBSOCKET_ERROR", str(exc), recoverable=False)
         finally:
+            active_ws_senders.discard(send_json)
+            active_ws_closers.discard(close_for_restart)
             if greeting_task is not None and not greeting_task.done():
                 greeting_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
