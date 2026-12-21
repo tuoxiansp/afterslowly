@@ -276,6 +276,14 @@ final class DuplexPhase2Tests: XCTestCase {
         return CompanionStore(defaults: defaults)
     }
 
+    @MainActor
+    private func waitUntil(timeoutSeconds: Double = 2.5, _ condition: () -> Bool) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition() && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
     // MARK: - 1. Binary Protocol & PCM16 Helpers
 
     func testDecodeValidBinaryTTSFrame() throws {
@@ -649,8 +657,10 @@ final class DuplexPhase2Tests: XCTestCase {
         store.sessionController = controller
 
         controller.connect(to: AppEndpointConfig(host: "127.0.0.1", port: 8765))
-        // Allow connection loop to open & native ping to fire at least once
-        try await Task.sleep(for: .milliseconds(55))
+        // Allow connection loop to open & native ping to fire at least once (tolerant of CI VM timer coalescing)
+        await waitUntil(timeoutSeconds: 2.5) {
+            controller.isConnected && mockWS.pingCount >= 1 && controller.lastPongTimestamp != nil
+        }
         XCTAssertTrue(controller.isConnected)
         XCTAssertTrue(store.isWebSocketConnected)
         XCTAssertGreaterThanOrEqual(mockWS.pingCount, 1, "Expected native WebSocket sendPing instead of JSON ping")
@@ -1594,7 +1604,12 @@ final class DuplexPhase2Tests: XCTestCase {
         controller.connect(to: AppEndpointConfig())
 
         // After ws1 fails and backs off, ws2 fails and increments consecutiveBackendLoadFailures -> 2, then opens ws3
-        try await Task.sleep(for: .milliseconds(140))
+        await waitUntil(timeoutSeconds: 3.0) {
+            controller.consecutiveBackendLoadFailures >= 2
+                && controller.consecutiveReconnectAttempts >= 2
+                && controller.isConnected
+                && store.ephemeralNotice != nil
+        }
         XCTAssertGreaterThanOrEqual(controller.consecutiveBackendLoadFailures, 2)
         XCTAssertGreaterThanOrEqual(controller.consecutiveReconnectAttempts, 2)
 
@@ -1606,7 +1621,11 @@ final class DuplexPhase2Tests: XCTestCase {
 
         // Once ws3 receives session(ready: true), backoff counters reset cleanly to 0
         ws3.enqueueIncoming(.text(#"{"type":"session","session_id":"recovered","ready":true,"phase":"ready","state":"idle","tts_speed":1.2,"models":{}}"#))
-        try await Task.sleep(for: .milliseconds(60))
+        await waitUntil(timeoutSeconds: 2.5) {
+            controller.isSessionReady
+                && controller.consecutiveReconnectAttempts == 0
+                && controller.consecutiveBackendLoadFailures == 0
+        }
         XCTAssertTrue(controller.isSessionReady)
         XCTAssertEqual(controller.consecutiveReconnectAttempts, 0)
         XCTAssertEqual(controller.consecutiveBackendLoadFailures, 0)
@@ -1936,34 +1955,34 @@ final class DuplexPhase2Tests: XCTestCase {
         store.sessionController = controller
 
         controller.connect(to: AppEndpointConfig())
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil(timeoutSeconds: 2.5) { controller.isConnected }
         ws1.enqueueIncoming(.text(#"{"type":"session","session_id":"before-restart","ready":true,"phase":"ready","state":"idle","tts_speed":1.2,"models":{}}"#))
-        try await Task.sleep(for: .milliseconds(40))
+        await waitUntil(timeoutSeconds: 2.5) { controller.isSessionReady && controller.isCapturingAudio }
         XCTAssertTrue(controller.isSessionReady)
         XCTAssertTrue(controller.isCapturingAudio)
 
         // Server signals planned restart before exiting to os.execv
         ws1.enqueueIncoming(.text(#"{"type":"state","state":"idle","reason":"restarting"}"#))
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil(timeoutSeconds: 2.5) { controller.isAwaitingPlannedRestart }
         XCTAssertTrue(controller.isAwaitingPlannedRestart)
         XCTAssertEqual(store.ephemeralNotice?.text, "正在应用配置并重启服务…")
         XCTAssertEqual(store.ephemeralNotice?.symbolName, "arrow.triangle.2.circlepath")
 
         // WS drops -> alarming disconnect notice must be suppressed while planned restart is active
         ws1.failIncoming(URLError(.networkConnectionLost))
-        try await Task.sleep(for: .milliseconds(25))
+        await waitUntil(timeoutSeconds: 2.5) { !controller.isConnected }
         XCTAssertNotEqual(store.ephemeralNotice?.text, "与语音服务连接已断开，正在重连…")
         XCTAssertNotEqual(store.ephemeralNotice?.symbolName, "wifi.slash")
         XCTAssertEqual(store.ephemeralNotice?.text, "正在应用配置并重启服务…")
         XCTAssertTrue(controller.isAwaitingPlannedRestart)
 
         // Wait for fast reconnect past ws2Refused onto ws3
-        try await Task.sleep(for: .milliseconds(150))
+        await waitUntil(timeoutSeconds: 3.0) { controller.isConnected }
         XCTAssertTrue(controller.isConnected)
 
         // Loading snapshot keeps planned restart active until ready == true
         ws3.enqueueIncoming(.text(#"{"type":"session","ready":false,"phase":"loading","state":"idle","tts_speed":1.4,"models":{}}"#))
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil(timeoutSeconds: 2.5) { abs(store.ttsSpeed - 1.4) < 0.001 }
         XCTAssertTrue(controller.isAwaitingPlannedRestart)
         XCTAssertNotEqual(store.ephemeralNotice?.text, "服务已重启就绪")
 
@@ -1971,7 +1990,9 @@ final class DuplexPhase2Tests: XCTestCase {
         mockAudio.stopMicCapture()
         XCTAssertFalse(controller.isCapturingAudio)
         ws3.enqueueIncoming(.text(#"{"type":"session","session_id":"after-restart","ready":true,"phase":"ready","state":"idle","tts_speed":1.4,"models":{}}"#))
-        try await Task.sleep(for: .milliseconds(50))
+        await waitUntil(timeoutSeconds: 2.5) {
+            !controller.isAwaitingPlannedRestart && controller.isSessionReady && controller.isCapturingAudio
+        }
 
         XCTAssertFalse(controller.isAwaitingPlannedRestart)
         XCTAssertTrue(controller.isSessionReady)
@@ -1984,7 +2005,7 @@ final class DuplexPhase2Tests: XCTestCase {
 
         let postRestartPCM = Data(repeating: 0x55, count: 640)
         mockAudio.simulateMicFrame(postRestartPCM, energy: 0.5)
-        try await Task.sleep(for: .milliseconds(30))
+        await waitUntil(timeoutSeconds: 2.5) { ws3.sentMessages.contains(.binary(postRestartPCM)) }
         XCTAssertTrue(ws3.sentMessages.contains(.binary(postRestartPCM)))
 
         controller.disconnect()
